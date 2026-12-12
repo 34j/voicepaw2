@@ -23,7 +23,9 @@ import time
 from pathlib import Path
 
 
-def _run(cmd: list[str], *, input_text: str | None = None, check: bool = False) -> subprocess.CompletedProcess[str]:
+def _run(
+    cmd: list[str], *, input_text: str | None = None, check: bool = False
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         input=input_text,
@@ -33,7 +35,9 @@ def _run(cmd: list[str], *, input_text: str | None = None, check: bool = False) 
     )
 
 
-def _colab_exec_python(session: str, code: str, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+def _colab_exec_python(
+    session: str, code: str, timeout: float = 120.0
+) -> subprocess.CompletedProcess[str]:
     return _run(
         ["colab", "exec", "-s", session, "--timeout", str(timeout)],
         input_text=code,
@@ -62,7 +66,9 @@ def acquire_l4_session(
 ) -> str:
     """Repeatedly provision Colab until an actual NVIDIA L4 is attached (killing silent T4s)."""
     for attempt in range(1, max_retries + 1):
-        print(f"[colab-l4] Attempt {attempt}/{max_retries}: requesting --gpu L4 for session '{session}'...")
+        print(
+            f"[colab-l4] Attempt {attempt}/{max_retries}: requesting --gpu L4 for session '{session}'..."
+        )
         # Ensure no stale session with same name lingers
         _run(["colab", "stop", "-s", session])
 
@@ -160,8 +166,8 @@ run_script = Path("/content/run_voicepaw2.sh")
 run_script.write_text('''#!/usr/bin/env bash
 set -euo pipefail
 export PYTHONUNBUFFERED=1
-if [ -n "{hf_token or ''}" ]; then
-  export HF_TOKEN="{hf_token or ''}"
+if [ -n "{hf_token or ""}" ]; then
+  export HF_TOKEN="{hf_token or ""}"
 fi
 mkdir -p /content/runs/voicepaw2
 if [ ! -f /content/data/genshin_ja/manifest.json ]; then
@@ -220,7 +226,14 @@ else:
         return False
 
     local_tar = local_out_dir / "voicepaw2_artifacts.tar.gz"
-    dl = _run(["colab", "download", "-s", session, "/content/voicepaw2_artifacts.tar.gz", str(local_tar)])
+    dl = _run([
+        "colab",
+        "download",
+        "-s",
+        session,
+        "/content/voicepaw2_artifacts.tar.gz",
+        str(local_tar),
+    ])
     if dl.returncode != 0:
         print(f"[colab-l4] Warning: artifact download failed: {dl.stderr.strip()}")
         return False
@@ -282,10 +295,14 @@ print("STATUS_JSON::" + __import__("json").dumps({
                 break
 
         if info is None:
-            print(f"[colab-l4] Poll #{tick}: failed to read status (rc={res.returncode}); session may have disconnected.")
+            print(
+                f"[colab-l4] Poll #{tick}: failed to read status (rc={res.returncode}); session may have disconnected."
+            )
             break
 
-        print(f"\n[colab-l4] Poll #{tick} | alive={info['alive']} | done={info['done']} | GPU: {info['gpu']}")
+        print(
+            f"\n[colab-l4] Poll #{tick} | alive={info['alive']} | done={info['done']} | GPU: {info['gpu']}"
+        )
         tail = str(info.get("tail", ""))
         if tail:
             print("--- remote train.log (last 20 lines) ---")
@@ -295,7 +312,9 @@ print("STATUS_JSON::" + __import__("json").dumps({
             retrieve_artifacts(session, local_out_dir)
 
         if bool(info["done"]) or not bool(info["alive"]):
-            print(f"[colab-l4] Remote process finished (done={info['done']}, alive={info['alive']}).")
+            print(
+                f"[colab-l4] Remote process finished (done={info['done']}, alive={info['alive']})."
+            )
             break
 
         time.sleep(poll_interval)
@@ -312,21 +331,31 @@ def main() -> None:
     parser.add_argument("--repo-url", default="https://github.com/34j/voicepaw2.git")
     parser.add_argument("--mode", choices=["arena", "train"], default="arena")
     parser.add_argument("--arch", default="harmonic_instrument")
-    parser.add_argument("--preset", choices=["compact", "balanced", "full_anime"], default="balanced")
+    parser.add_argument(
+        "--preset", choices=["compact", "balanced", "full_anime"], default="balanced"
+    )
     parser.add_argument("--steps-per-arch", type=int, default=35_000)
     parser.add_argument("--gan-start-step", type=int, default=8_000)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--max-clips-per-speaker", type=int, default=1000)
     parser.add_argument("--use-ssl", action="store_true")
-    parser.add_argument("--logger", choices=["tensorboard", "mlflow", "both"], default="tensorboard")
+    parser.add_argument(
+        "--logger", choices=["tensorboard", "mlflow", "both"], default="tensorboard"
+    )
     parser.add_argument("--max-retries", type=int, default=40)
     parser.add_argument("--retry-delay", type=float, default=20.0)
     parser.add_argument("--poll-interval", type=float, default=120.0)
     parser.add_argument("--retrieve-every", type=int, default=5)
     parser.add_argument("--local-out-dir", default="colab_runs/voicepaw2")
-    parser.add_argument("--acquire-only", action="store_true", help="Only acquire L4 and verify GPU")
-    parser.add_argument("--detach", action="store_true", help="Launch training on L4 and exit without polling")
-    parser.add_argument("--no-stop", action="store_true", help="Keep Colab session alive after completion")
+    parser.add_argument(
+        "--acquire-only", action="store_true", help="Only acquire L4 and verify GPU"
+    )
+    parser.add_argument(
+        "--detach", action="store_true", help="Launch training on L4 and exit without polling"
+    )
+    parser.add_argument(
+        "--no-stop", action="store_true", help="Keep Colab session alive after completion"
+    )
     args = parser.parse_args()
 
     # Read local HF token if present so Colab downloads fast without rate limits
@@ -359,7 +388,9 @@ def main() -> None:
     )
 
     if args.detach:
-        print(f"[colab-l4] Detached! Check logs with: colab exec -s {args.session} <<< \"!tail -n 30 /content/runs/voicepaw2/train.log\"")
+        print(
+            f'[colab-l4] Detached! Check logs with: colab exec -s {args.session} <<< "!tail -n 30 /content/runs/voicepaw2/train.log"'
+        )
         return
 
     poll_and_retrieve(

@@ -12,11 +12,12 @@ A unique physics-meets-neural architecture tailored specifically for low-male ->
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ..config import AudioConfig, FeatureConfig, ModelConfig
 from .common import (
     F0AwareRegisterConditioner,
     GenderSpeakerAdversarialHead,
@@ -25,6 +26,9 @@ from .common import (
     NSFiSTFTHead,
     OptionalConditionBus,
 )
+
+if TYPE_CHECKING:
+    from voicepaw2.config import AudioConfig, FeatureConfig, ModelConfig
 
 
 class DifferentiableFormantWarper(nn.Module):
@@ -56,7 +60,7 @@ class DifferentiableFormantWarper(nn.Module):
             # Strict monotonic CDF in [0, 1] via softplus + cumulative sum
             deltas = F.softplus(delta_logits.float() + 0.5) + 1e-3  # (B, K, T)
             cdf = torch.cumsum(deltas, dim=1)
-            cdf = cdf / cdf[:, -1:, :].clamp_min(1e-5)
+            cdf /= cdf[:, -1:, :].clamp_min(1e-5)
             # Prepend 0 so frequency 0 maps cleanly to 0
             cdf = F.pad(cdf, (0, 0, 1, 0), value=0.0)  # (B, K+1, T)
 
@@ -136,26 +140,21 @@ class DualStreamFormantModel(nn.Module):
             n_freqs=self.n_freqs,
             n_control_points=model_cfg.formant_control_points,
         )
-        self.warped_encoder = nn.Sequential(
-            nn.Conv1d(self.n_freqs, dim, kernel_size=1),
-            nn.SiLU(),
-        )
+        self.warped_encoder = nn.Conv1d(self.n_freqs, dim, kernel_size=1)
 
         # Stream B: Neural anime timbre residual + harmonic synthesis
         self.in_proj = nn.Conv1d(model_cfg.bottleneck_dim, dim, kernel_size=1)
-        self.blocks = nn.ModuleList(
-            [
-                MatryoshkaConvNeXtBlock(
-                    dim=dim,
-                    cond_dim=dim,
-                    kernel_size=model_cfg.conv_kernel_size,
-                    dilation=1 if i % 2 == 0 else 2,
-                    causal=model_cfg.causal,
-                    lookahead_frames=model_cfg.lookahead_frames if i < 2 else 0,
-                )
-                for i in range(max(4, model_cfg.num_layers - 2))
-            ]
-        )
+        self.blocks = nn.ModuleList([
+            MatryoshkaConvNeXtBlock(
+                dim=dim,
+                cond_dim=dim,
+                kernel_size=model_cfg.conv_kernel_size,
+                dilation=1 if i % 2 == 0 else 2,
+                causal=model_cfg.causal,
+                lookahead_frames=model_cfg.lookahead_frames if i < 2 else 0,
+            )
+            for i in range(max(4, model_cfg.num_layers - 2))
+        ])
 
         # Learned time-frequency gate fusing Stream A warped formants & Stream B anime synthesis
         self.tf_gate = nn.Conv1d(dim, self.n_freqs, kernel_size=1)
@@ -222,7 +221,7 @@ class DualStreamFormantModel(nn.Module):
         c_active = (
             self.model_cfg.hidden_dim
             if width_scale >= 0.999
-            else max(32, int(round(self.model_cfg.hidden_dim * width_scale)))
+            else max(32, round(self.model_cfg.hidden_dim * width_scale))
         )
         c_active = min(c_active, self.model_cfg.hidden_dim)
 
@@ -231,13 +230,13 @@ class DualStreamFormantModel(nn.Module):
             self.in_proj.weight[:c_active],
             self.in_proj.bias[:c_active] if self.in_proj.bias is not None else None,
         )
-        w_conv = self.warped_encoder[0]
-        assert isinstance(w_conv, nn.Conv1d)
         h_a = F.silu(
             F.conv1d(
                 warped_log_mag.to(h_b.dtype),
-                w_conv.weight[:c_active],
-                w_conv.bias[:c_active] if w_conv.bias is not None else None,
+                self.warped_encoder.weight[:c_active],
+                self.warped_encoder.bias[:c_active]
+                if self.warped_encoder.bias is not None
+                else None,
             )
         )
         h = h_b + 0.5 * h_a

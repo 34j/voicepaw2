@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import soundfile as sf
@@ -14,7 +14,8 @@ from PIL import Image
 from torch import Tensor
 from torch.utils.tensorboard import SummaryWriter
 
-from .config import LoggerBackend
+if TYPE_CHECKING:
+    from .config import LoggerBackend
 
 logger = logging.getLogger(__name__)
 
@@ -57,20 +58,30 @@ class ExperimentLogger:
             self.tb = SummaryWriter(log_dir=str(self.log_dir / "tb" / run_name))
 
         if backend in {"mlflow", "both"}:
-            try:
-                mlf = importlib.import_module("mlflow")
-                mlf.set_tracking_uri(f"file://{(self.log_dir / 'mlruns').resolve()}")
-                mlf.set_experiment(experiment_name)
-                mlf.start_run(run_name=run_name)
-                if hparams:
-                    flat = {k: str(v)[:250] for k, v in hparams.items()}
-                    mlf.log_params(flat)
-                self.mlflow = mlf
-                self._mlflow_active = True
-            except Exception as exc:
-                logger.warning("MLflow unavailable (%s); falling back to TensorBoard only.", exc)
-                if self.tb is None:
-                    self.tb = SummaryWriter(log_dir=str(self.log_dir / "tb" / run_name))
+            self._init_mlflow(experiment_name, run_name, hparams)
+
+    def _init_mlflow(
+        self,
+        experiment_name: str,
+        run_name: str,
+        hparams: dict[str, Any] | None,
+    ) -> None:
+        try:
+            mlf = importlib.import_module("mlflow")
+        except ImportError as exc:
+            logger.warning("MLflow unavailable (%s); falling back to TensorBoard only.", exc)
+            if self.tb is None:
+                self.tb = SummaryWriter(log_dir=str(self.log_dir / "tb" / run_name))
+            return
+
+        mlf.set_tracking_uri(f"file://{(self.log_dir / 'mlruns').resolve()}")
+        mlf.set_experiment(experiment_name)
+        mlf.start_run(run_name=run_name)
+        if hparams:
+            flat = {k: str(v)[:250] for k, v in hparams.items()}
+            mlf.log_params(flat)
+        self.mlflow = mlf
+        self._mlflow_active = True
 
     def log_scalars(self, metrics: dict[str, float], step: int) -> None:
         """Record scalar metrics."""

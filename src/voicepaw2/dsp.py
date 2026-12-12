@@ -7,12 +7,14 @@ under bf16 autocast to guarantee numerical stability and sharp phase fidelity.
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .config import AudioConfig
+if TYPE_CHECKING:
+    from .config import AudioConfig
 
 
 def _hz_to_mel(hz: Tensor) -> Tensor:
@@ -45,7 +47,7 @@ def create_mel_filterbank(
     fb = torch.maximum(torch.zeros(1), torch.minimum(down_slopes, up_slopes))
 
     enorm = 2.0 / (f_pts[2 : n_mels + 2] - f_pts[:n_mels]).clamp_min(1e-8)
-    fb = fb * enorm.unsqueeze(0)
+    fb *= enorm.unsqueeze(0)
     return fb.transpose(0, 1).contiguous()
 
 
@@ -56,7 +58,7 @@ def stft_magnitude_phase(
     win_length: int,
     window: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """Compute centered STFT magnitude and complex spectrum aligned to ``T // hop_length`` frames."""
+    """Compute centered STFT magnitude and complex spectrum aligned to ``T // hop_length``."""
     with torch.amp.autocast("cuda", enabled=False):
         x = wav.float()
         if window is None or window.device != x.device:
@@ -172,17 +174,18 @@ class InstrumentFeatureExtractor(nn.Module):
         tuple[Tensor, Tensor, Tensor, Tensor]
             ``(yingram, f0_hz, uv, hnr)`` with shapes ``(B, K, T)``, ``(B, 1, T)``,
             ``(B, 1, T)``, ``(B, 1, T)``.
+
         """
         with torch.amp.autocast("cuda", enabled=False):
             x = wav.float()
-            bsz, n_samples = x.shape
+            _bsz, n_samples = x.shape
             hop = self.cfg.hop_length
             n_frames = n_samples // hop
             win = self.cfg.win_length
             pad = win // 2
             x_pad = F.pad(x, (pad, pad), mode="reflect")
             frames = x_pad.unfold(dimension=-1, size=win, step=hop)[:, :n_frames, :]  # (B, T, W)
-            frames = frames - frames.mean(dim=-1, keepdim=True)
+            frames -= frames.mean(dim=-1, keepdim=True)
 
             # Frame autocorrelation via FFT (O(W log W) on GPU)
             fft_size = 1 << (2 * win - 1).bit_length()
@@ -351,6 +354,7 @@ def map_pitch_to_target(
     tuple[Tensor, Tensor]
         ``(mapped_f0_hz, shift_semitones_per_item)`` where ``mapped_f0_hz`` has shape
         ``(B, 1, T)`` and ``shift_semitones_per_item`` has shape ``(B,)``.
+
     """
     with torch.amp.autocast("cuda", enabled=False):
         voiced = (f0 > 1.0) & (uv > 0.35)
@@ -366,7 +370,7 @@ def map_pitch_to_target(
         mapped_f0 = torch.exp(mapped_log).clamp(f0_min, f0_max)
         mapped_f0 = torch.where(voiced, mapped_f0, torch.zeros_like(mapped_f0))
 
-        mean_shift_semitones = (
-            (tgt_log_mean.float() - src_log_mean.float() + extra_log) * (12.0 / math.log(2.0))
+        mean_shift_semitones = (tgt_log_mean.float() - src_log_mean.float() + extra_log) * (
+            12.0 / math.log(2.0)
         )
         return mapped_f0, mean_shift_semitones

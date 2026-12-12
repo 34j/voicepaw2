@@ -89,7 +89,12 @@ class VoiceConverter:
                 return s
         if self.speakers:
             return next(iter(self.speakers.values()))
-        return {"speaker_id": 0, "name": "default", "f0_log_mean": math.log(310.0), "f0_log_std": 0.25}
+        return {
+            "speaker_id": 0,
+            "name": "default",
+            "f0_log_mean": math.log(310.0),
+            "f0_log_std": 0.25,
+        }
 
     @torch.no_grad()
     def convert_tensor(
@@ -207,7 +212,9 @@ class VoiceConverter:
 class _ONNXExportWrapper(nn.Module):
     """Stateless-IO wrapper exposing raw feature tensors -> output waveform for ONNX export."""
 
-    def __init__(self, model: nn.Module, width_scale: float = 1.0, pitch_lock: float = 0.85) -> None:
+    def __init__(
+        self, model: nn.Module, width_scale: float = 1.0, pitch_lock: float = 0.85
+    ) -> None:
         super().__init__()
         self.model = model
         self.width_scale = width_scale

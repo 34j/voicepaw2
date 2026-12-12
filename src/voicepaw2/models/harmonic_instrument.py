@@ -9,10 +9,11 @@ Frame-synchronous musical-instrument voice converter (~7M params):
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ..config import AudioConfig, FeatureConfig, ModelConfig
 from .common import (
     F0AwareRegisterConditioner,
     GenderSpeakerAdversarialHead,
@@ -21,6 +22,9 @@ from .common import (
     NSFiSTFTHead,
     OptionalConditionBus,
 )
+
+if TYPE_CHECKING:
+    from voicepaw2.config import AudioConfig, FeatureConfig, ModelConfig
 
 
 class HarmonicInstrumentModel(nn.Module):
@@ -59,19 +63,17 @@ class HarmonicInstrumentModel(nn.Module):
         )
         self.in_proj = nn.Conv1d(model_cfg.bottleneck_dim, model_cfg.hidden_dim, kernel_size=1)
         dilations = [1, 2, 4, 1, 2, 4, 1, 1]
-        self.blocks = nn.ModuleList(
-            [
-                MatryoshkaConvNeXtBlock(
-                    dim=model_cfg.hidden_dim,
-                    cond_dim=model_cfg.hidden_dim,
-                    kernel_size=model_cfg.conv_kernel_size,
-                    dilation=dilations[i % len(dilations)],
-                    causal=model_cfg.causal,
-                    lookahead_frames=model_cfg.lookahead_frames if i < 2 else 0,
-                )
-                for i in range(model_cfg.num_layers)
-            ]
-        )
+        self.blocks = nn.ModuleList([
+            MatryoshkaConvNeXtBlock(
+                dim=model_cfg.hidden_dim,
+                cond_dim=model_cfg.hidden_dim,
+                kernel_size=model_cfg.conv_kernel_size,
+                dilation=dilations[i % len(dilations)],
+                causal=model_cfg.causal,
+                lookahead_frames=model_cfg.lookahead_frames if i < 2 else 0,
+            )
+            for i in range(model_cfg.num_layers)
+        ])
         self.head = NSFiSTFTHead(
             in_dim=model_cfg.hidden_dim,
             audio_cfg=audio_cfg,
@@ -130,7 +132,7 @@ class HarmonicInstrumentModel(nn.Module):
         c_active = (
             self.model_cfg.hidden_dim
             if width_scale >= 0.999
-            else max(32, int(round(self.model_cfg.hidden_dim * width_scale)))
+            else max(32, round(self.model_cfg.hidden_dim * width_scale))
         )
         c_active = min(c_active, self.model_cfg.hidden_dim)
         h = F.conv1d(

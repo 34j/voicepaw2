@@ -18,7 +18,7 @@ import logging
 import random
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -27,7 +27,6 @@ from safetensors.torch import save_file
 from torch import Tensor, nn
 from tqdm import tqdm
 
-from .config import ArchName, TrainConfig
 from .data.dataset import VoiceDataset, build_dataloaders
 from .dsp import InstrumentFeatureExtractor, map_pitch_to_target, shift_yingram_semitones
 from .logging_utils import ExperimentLogger
@@ -43,6 +42,9 @@ from .losses import (
 from .models import ALL_ARCHS, ModelOutput, create_model
 from .perturbation import MasculinizingPerturber
 from .ssl import OptionalSSLAnchor
+
+if TYPE_CHECKING:
+    from .config import ArchName, TrainConfig
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +161,7 @@ def _run_validation(
             src_feats = extractor.extract_spectral_and_expression(src_wav)
             ssl_feat = ssl_anchor(src_wav, target_frames=src_feats["mel"].shape[-1])
 
-            if step == 0 or step == cfg.val_every:
+            if step in {0, cfg.val_every}:
                 exp_logger.log_audio(
                     f"{prefix}_src/{src_name}", src_wav[0], cfg.audio.sample_rate, step
                 )
@@ -217,9 +219,7 @@ def train_model(cfg: TrainConfig) -> Path:
     disc = CombinedAudioDiscriminator()
 
     if cfg.compile_model and hasattr(torch, "compile"):
-        compiled = torch.compile(model)
-        assert isinstance(compiled, nn.Module)
-        model = compiled
+        model = cast("nn.Module", torch.compile(model))
 
     opt_g = torch.optim.AdamW(
         model.parameters(),
@@ -383,12 +383,12 @@ def train_model(cfg: TrainConfig) -> Path:
             # Flow matching / MeanFlow auxiliary loss (for FlowInstrument)
             loss_flow_val = 0.0
             if out_full.flow_loss is not None:
-                loss_g = loss_g + 10.0 * out_full.flow_loss
+                loss_g += 10.0 * out_full.flow_loss
                 loss_flow_val = float(out_full.flow_loss.item())
 
             # Direct formant-warp guidance (for DualStreamFormantNet)
             if out_full.warped_log_mag is not None:
-                loss_g = loss_g + 2.0 * F.l1_loss(
+                loss_g += 2.0 * F.l1_loss(
                     out_full.warped_log_mag.float(), tgt_feats["log_mag"].float()
                 )
 
@@ -402,7 +402,7 @@ def train_model(cfg: TrainConfig) -> Path:
                 loss_spk = F.cross_entropy(out_full.adv_speaker_logits.float(), speaker_id)
                 loss_gen = F.cross_entropy(out_full.adv_gender_logits.float(), is_female)
                 loss_grl = loss_spk + 2.0 * loss_gen
-                loss_g = loss_g + cfg.grl_loss_weight * loss_grl
+                loss_g += cfg.grl_loss_weight * loss_grl
                 loss_grl_val = float(loss_grl.item())
 
             # Matryoshka Elastic Sub-Width + SSL-OFF In-Place Self-Distillation
@@ -431,7 +431,7 @@ def train_model(cfg: TrainConfig) -> Path:
                     loss_distill = mel_loss_fn(
                         out_sub.wav, out_full.wav.detach()
                     ) + 0.5 * F.l1_loss(out_sub.log_mag.float(), out_full.log_mag.detach().float())
-                    loss_g = loss_g + cfg.distill_loss_weight * loss_distill
+                    loss_g += cfg.distill_loss_weight * loss_distill
                     loss_distill_val = float(loss_distill.item())
 
             # Stage-2 GAN + Feature Matching + Cross-Gender Male->Cute-Anime Adversarial Realism
@@ -494,9 +494,7 @@ def train_model(cfg: TrainConfig) -> Path:
                         cg_logits, _ = disc(out_cg.wav)
                         loss_cg_adv = hinge_gen_loss(cg_logits)
                         loss_cg_expr = expr_loss_fn(out_cg.wav, wav_clean[m_idx])
-                        loss_g = loss_g + cfg.cross_gender_adv_weight * (
-                            loss_cg_adv + loss_cg_expr
-                        )
+                        loss_g += cfg.cross_gender_adv_weight * (loss_cg_adv + loss_cg_expr)
 
         accelerator.backward(loss_g)
         accelerator.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -521,8 +519,11 @@ def train_model(cfg: TrainConfig) -> Path:
             if exp_logger is not None:
                 exp_logger.log_scalars(metrics, step)
 
-        if (step % cfg.val_every == 0 or step == cfg.max_steps) and accelerator.is_main_process:
-            assert exp_logger is not None
+        if (
+            (step % cfg.val_every == 0 or step == cfg.max_steps)
+            and accelerator.is_main_process
+            and exp_logger is not None
+        ):
             val_metrics = _run_validation(
                 model=accelerator.unwrap_model(model),
                 val_ds=val_ds,

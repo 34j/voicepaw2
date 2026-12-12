@@ -9,13 +9,17 @@ Includes:
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.nn.utils.parametrizations import weight_norm
 
-from .config import AudioConfig
 from .dsp import MelSpectrogram, stft_magnitude_phase
+
+if TYPE_CHECKING:
+    from .config import AudioConfig
 
 
 class MultiResolutionSTFTLoss(nn.Module):
@@ -47,9 +51,9 @@ class MultiResolutionSTFTLoss(nn.Module):
                 window = getattr(self, f"win_{i}")
                 mag_p, _ = stft_magnitude_phase(p, n_fft, hop, win_len, window)
                 mag_t, _ = stft_magnitude_phase(t, n_fft, hop, win_len, window)
-                sc = torch.linalg.norm(mag_t - mag_p, ord="fro", dim=(-2, -1)) / (
-                    torch.linalg.norm(mag_t, ord="fro", dim=(-2, -1)).clamp_min(1e-5)
-                )
+                diff_norm = (mag_t - mag_p).pow(2).sum(dim=(-2, -1)).sqrt()
+                tgt_norm = mag_t.pow(2).sum(dim=(-2, -1)).sqrt().clamp_min(1e-5)
+                sc = diff_norm / tgt_norm
                 lm = F.l1_loss(torch.log(mag_p.clamp_min(1e-5)), torch.log(mag_t.clamp_min(1e-5)))
                 total = total + sc.mean() + lm
             return total / len(self.fft_sizes)
@@ -69,7 +73,7 @@ class AnimeClarityMelLoss(nn.Module):
         lo = int(audio_cfg.n_mels * 0.42)
         hi = int(audio_cfg.n_mels * 0.92)
         w[lo:hi] = 1.45
-        w = w / w.mean()
+        w /= w.mean()
         self.register_buffer("band_weights", w.view(1, -1, 1), persistent=False)
 
     def forward(self, pred_wav: Tensor, target_wav: Tensor) -> Tensor:
@@ -115,7 +119,9 @@ class _SubPeriodDiscriminator(nn.Module):
         for i, out_c in enumerate(channels):
             stride = (3, 1) if i < len(channels) - 1 else (1, 1)
             convs.append(
-                weight_norm(nn.Conv2d(in_c, out_c, kernel_size=(5, 1), stride=stride, padding=(2, 0)))
+                weight_norm(
+                    nn.Conv2d(in_c, out_c, kernel_size=(5, 1), stride=stride, padding=(2, 0))
+                )
             )
             in_c = out_c
         self.convs = nn.ModuleList(convs)
@@ -146,14 +152,12 @@ class _SubSpectrogramDiscriminator(nn.Module):
         self.n_fft = n_fft
         self.hop_length = hop_length
         self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
-        self.convs = nn.ModuleList(
-            [
-                weight_norm(nn.Conv2d(1, 32, kernel_size=(5, 3), stride=(2, 1), padding=(2, 1))),
-                weight_norm(nn.Conv2d(32, 64, kernel_size=(5, 3), stride=(2, 2), padding=(2, 1))),
-                weight_norm(nn.Conv2d(64, 128, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))),
-                weight_norm(nn.Conv2d(128, 256, kernel_size=(3, 3), stride=(2, 1), padding=(1, 1))),
-            ]
-        )
+        self.convs = nn.ModuleList([
+            weight_norm(nn.Conv2d(1, 32, kernel_size=(5, 3), stride=(2, 1), padding=(2, 1))),
+            weight_norm(nn.Conv2d(32, 64, kernel_size=(5, 3), stride=(2, 2), padding=(2, 1))),
+            weight_norm(nn.Conv2d(64, 128, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))),
+            weight_norm(nn.Conv2d(128, 256, kernel_size=(3, 3), stride=(2, 1), padding=(1, 1))),
+        ])
         self.post = weight_norm(nn.Conv2d(256, 1, kernel_size=(3, 3), padding=(1, 1)))
 
     def forward(self, wav: Tensor) -> tuple[Tensor, list[Tensor]]:
@@ -182,17 +186,15 @@ class CombinedAudioDiscriminator(nn.Module):
     def __init__(self) -> None:
         """Initialize 4 period discriminators and 3 spectrogram discriminators."""
         super().__init__()
-        self.sub_discs = nn.ModuleList(
-            [
-                _SubPeriodDiscriminator(2),
-                _SubPeriodDiscriminator(3),
-                _SubPeriodDiscriminator(5),
-                _SubPeriodDiscriminator(7),
-                _SubSpectrogramDiscriminator(512, 128),
-                _SubSpectrogramDiscriminator(1024, 256),
-                _SubSpectrogramDiscriminator(1920, 480),
-            ]
-        )
+        self.sub_discs = nn.ModuleList([
+            _SubPeriodDiscriminator(2),
+            _SubPeriodDiscriminator(3),
+            _SubPeriodDiscriminator(5),
+            _SubPeriodDiscriminator(7),
+            _SubSpectrogramDiscriminator(512, 128),
+            _SubSpectrogramDiscriminator(1024, 256),
+            _SubSpectrogramDiscriminator(1920, 480),
+        ])
 
     def forward(self, wav: Tensor) -> tuple[list[Tensor], list[list[Tensor]]]:
         """Return per-discriminator logit maps and intermediate feature maps."""
@@ -217,7 +219,7 @@ def hinge_gen_loss(fake_logits: list[Tensor]) -> Tensor:
     """Hinge GAN generator loss."""
     loss = fake_logits[0].new_zeros(())
     for f in fake_logits:
-        loss = loss + (-f.float()).mean()
+        loss += (-f.float()).mean()
     return loss / len(fake_logits)
 
 
@@ -230,6 +232,6 @@ def feature_matching_loss(
     count = 0
     for r_list, f_list in zip(real_fmaps, fake_fmaps, strict=True):
         for r, f in zip(r_list, f_list, strict=True):
-            loss = loss + F.l1_loss(f.float(), r.detach().float())
+            loss += F.l1_loss(f.float(), r.detach().float())
             count += 1
     return loss / max(count, 1)

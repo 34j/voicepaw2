@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import random
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import soundfile as sf
@@ -13,7 +13,8 @@ import torch
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from ..config import AudioConfig, TrainConfig
+if TYPE_CHECKING:
+    from voicepaw2.config import AudioConfig, TrainConfig
 
 
 class VoiceDataset(Dataset[dict[str, Any]]):
@@ -50,7 +51,7 @@ class VoiceDataset(Dataset[dict[str, Any]]):
         self.num_speakers = max((int(s["speaker_id"]) for s in manifest["speakers"]), default=0) + 1
 
     def __len__(self) -> int:
-        """Number of clips in split."""
+        """Return number of clips in split."""
         return len(self.items)
 
     def _load_crop(self, path: Path) -> Tensor:

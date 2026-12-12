@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ..config import AudioConfig, FeatureConfig, ModelConfig
+if TYPE_CHECKING:
+    from voicepaw2.config import AudioConfig, FeatureConfig
 
 
 @dataclass
@@ -45,17 +46,14 @@ class _GradReverse(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor, None]:
-        grad_output = grad_outputs[0]
-        assert isinstance(grad_output, Tensor)
+        grad_output = cast("Tensor", grad_outputs[0])
         lambd = float(ctx.lambd)
         return grad_output.mul(-lambd), None
 
 
 def grad_reverse(x: Tensor, lambd: float = 0.5) -> Tensor:
     """Apply Gradient Reversal Layer to ``x``."""
-    out = _GradReverse.apply(x, lambd)
-    assert isinstance(out, Tensor)
-    return out
+    return cast("Tensor", _GradReverse.apply(x, lambd))
 
 
 class GenderSpeakerAdversarialHead(nn.Module):
@@ -130,7 +128,7 @@ class ElasticConv1d(nn.Module):
             return self.conv(x_pad)
 
         c_in = x.shape[1]
-        c_out = max(16, int(round(self.out_channels * width_scale)))
+        c_out = max(16, round(self.out_channels * width_scale))
         c_out = min(c_out, self.out_channels)
         if self.groups == self.in_channels and self.in_channels == self.out_channels:
             # Depthwise convolution slicing
@@ -188,11 +186,11 @@ class MatryoshkaConvNeXtBlock(nn.Module):
         scale, shift = gamma_beta.chunk(2, dim=-1)
         h_t = h_t * (1.0 + scale) + shift
 
-        mid_c = max(32, int(round(self.pw1.out_features * (c / self.dim))))
+        mid_c = max(32, round(self.pw1.out_features * (c / self.dim)))
         h_t = F.linear(h_t, self.pw1.weight[:mid_c, :c], self.pw1.bias[:mid_c])
         h_t = F.gelu(h_t)
         h_t = F.linear(h_t, self.pw2.weight[:c, :mid_c], self.pw2.bias[:c])
-        h_t = h_t * self.gamma[:c]
+        h_t *= self.gamma[:c]
         return residual + h_t.transpose(1, 2)
 
 
@@ -298,13 +296,13 @@ class OptionalConditionBus(nn.Module):
         h = self.expr_proj(expr)
 
         if self.feat_cfg.use_whitened_articulation:
-            h = h + self.whitened_proj(whitened)
+            h += self.whitened_proj(whitened)
 
         # Optional Yingram plug-in
         if self.feat_cfg.use_yingram and yingram is not None:
-            h = h + self.yingram_proj(yingram)
+            h += self.yingram_proj(yingram)
         else:
-            h = h + self.null_yingram.expand(bsz, -1, n_frames)
+            h += self.null_yingram.expand(bsz, -1, n_frames)
 
         # Optional F0 plug-in with condition dropout during training
         use_f0_now = self.feat_cfg.use_f0 and (target_f0 is not None) and (not force_drop_f0)
@@ -316,13 +314,13 @@ class OptionalConditionBus(nn.Module):
             )
             f0_emb = self.f0_proj(torch.cat([log_f0, uv], dim=1))
             if self.training and self.feat_cfg.f0_dropout_prob > 0.0:
-                keep = (
-                    torch.rand(bsz, 1, 1, device=h.device) >= self.feat_cfg.f0_dropout_prob
-                ).to(h.dtype)
+                keep = (torch.rand(bsz, 1, 1, device=h.device) >= self.feat_cfg.f0_dropout_prob).to(
+                    h.dtype
+                )
                 f0_emb = keep * f0_emb + (1.0 - keep) * self.null_f0
-            h = h + f0_emb
+            h += f0_emb
         else:
-            h = h + self.null_f0.expand(bsz, -1, n_frames)
+            h += self.null_f0.expand(bsz, -1, n_frames)
 
         # Optional SSL semantic anchor with condition dropout during training
         use_ssl_now = (ssl_feat is not None) and (not force_drop_ssl)
@@ -333,9 +331,9 @@ class OptionalConditionBus(nn.Module):
                     torch.rand(bsz, 1, 1, device=h.device) >= self.feat_cfg.ssl_dropout_prob
                 ).to(h.dtype)
                 ssl_emb = keep * ssl_emb + (1.0 - keep) * self.null_ssl
-            h = h + ssl_emb
+            h += ssl_emb
         else:
-            h = h + self.null_ssl.expand(bsz, -1, n_frames)
+            h += self.null_ssl.expand(bsz, -1, n_frames)
 
         return self.fuse(h)
 
@@ -385,7 +383,7 @@ class HarmonicPlusNoiseNSF(nn.Module):
                 init_phase = torch.rand(bsz, 1, self.n_harmonics, device=f0_hz.device) * (
                     2.0 * math.pi
                 )
-                phase = phase + init_phase
+                phase += init_phase
 
             sines = torch.sin(phase) * nyq_mask
             harmonic = self.harmonic_weights(sines).squeeze(-1) * uv_up * pitch_lock
@@ -413,10 +411,7 @@ class NSFiSTFTHead(nn.Module):
         self.register_buffer("window", torch.hann_window(audio_cfg.win_length), persistent=False)
 
         # Project harmonic excitation STFT magnitude into decoder latent space
-        self.nsf_proj = nn.Sequential(
-            nn.Conv1d(self.n_freqs, in_dim, kernel_size=1),
-            nn.SiLU(),
-        )
+        self.nsf_proj = nn.Conv1d(self.n_freqs, in_dim, kernel_size=1)
         self.mag_head = nn.Conv1d(in_dim, self.n_freqs, kernel_size=1)
         self.phase_cos_head = nn.Conv1d(in_dim, self.n_freqs, kernel_size=1)
         self.phase_sin_head = nn.Conv1d(in_dim, self.n_freqs, kernel_size=1)
@@ -431,8 +426,9 @@ class NSFiSTFTHead(nn.Module):
         width_scale: float = 1.0,
     ) -> tuple[Tensor, Tensor]:
         """Synthesize waveform ``(B, T_wav)`` and predicted ``log_mag (B, F, T)``."""
+        del width_scale
         c = h.shape[1]
-        bsz, _, n_frames = h.shape
+        _bsz, _, n_frames = h.shape
         n_samples = n_frames * self.audio_cfg.hop_length
 
         # Synthesize F0-driven harmonic-plus-noise excitation & convert to STFT
@@ -451,13 +447,11 @@ class NSFiSTFTHead(nn.Module):
             exc_log_mag = torch.log(exc_spec.abs().clamp_min(1e-5))
 
         # Slice-compatible projection of harmonic source features
-        proj_conv = self.nsf_proj[0]
-        assert isinstance(proj_conv, nn.Conv1d)
         nsf_feat = F.silu(
             F.conv1d(
                 exc_log_mag.to(h.dtype),
-                proj_conv.weight[:c],
-                proj_conv.bias[:c] if proj_conv.bias is not None else None,
+                self.nsf_proj.weight[:c],
+                self.nsf_proj.bias[:c] if self.nsf_proj.bias is not None else None,
             )
         )
         fused = h + self.nsf_gate * nsf_feat

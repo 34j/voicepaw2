@@ -34,10 +34,9 @@ from voicepaw2.trainer import run_arena
 
 def _make_sine_wav(freq_hz: float, sr: int = 24000, n_samples: int = 15360) -> torch.Tensor:
     t = torch.arange(n_samples, dtype=torch.float32) / sr
-    wav = 0.5 * torch.sin(2.0 * math.pi * freq_hz * t) + 0.2 * torch.sin(
+    return 0.5 * torch.sin(2.0 * math.pi * freq_hz * t) + 0.2 * torch.sin(
         4.0 * math.pi * freq_hz * t
     )
-    return wav
 
 
 def test_dsp_and_perturbation_pipeline():
@@ -124,7 +123,7 @@ def test_all_architectures_forward_backward(arch: ArchName, causal: bool):
         assert torch.isfinite(out.wav).all()
         loss = out.wav.pow(2).mean()
         if out.flow_loss is not None:
-            loss = loss + out.flow_loss
+            loss += out.flow_loss
         loss.backward()
 
 
@@ -136,7 +135,9 @@ def test_losses_and_discriminators():
     mel_l = AnimeClarityMelLoss(cfg)(fake, wav)
     stft_l = MultiResolutionSTFTLoss()(fake, wav)
     expr_l = ExpressionPreservationLoss(cfg.hop_length)(fake, wav)
-    assert torch.isfinite(mel_l) and torch.isfinite(stft_l) and torch.isfinite(expr_l)
+    assert torch.isfinite(mel_l)
+    assert torch.isfinite(stft_l)
+    assert torch.isfinite(expr_l)
 
     disc = CombinedAudioDiscriminator()
     r_logits, r_fmaps = disc(wav)

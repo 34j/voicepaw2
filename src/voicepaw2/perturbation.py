@@ -10,13 +10,14 @@ target utterances into simulated low-male inputs during training:
 
 from __future__ import annotations
 
-import math
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .config import AudioConfig, FeatureConfig
+if TYPE_CHECKING:
+    from .config import AudioConfig, FeatureConfig
 
 
 class MasculinizingPerturber(nn.Module):
@@ -64,7 +65,7 @@ class MasculinizingPerturber(nn.Module):
         t_lin = torch.linspace(-1.0, 1.0, n_frames, device=spec.device)
         grid_t = t_lin.view(1, 1, n_frames).expand(bsz, n_freqs, n_frames)
 
-        # Warp formant envelope: alpha < 1 stretches male formants downward (samples higher source f)
+        # Warp formant envelope: alpha < 1 stretches male formants downward
         f_01 = torch.linspace(0.0, 1.0, n_freqs, device=spec.device).view(1, n_freqs, 1)
         src_env_f = (f_01 / formant_alpha.view(bsz, 1, 1).clamp_min(0.5)).clamp(0.0, 1.0)
         grid_env = torch.stack([grid_t, src_env_f.expand(bsz, n_freqs, n_frames) * 2.0 - 1.0], -1)
@@ -127,7 +128,7 @@ class MasculinizingPerturber(nn.Module):
 
         eq_db = chest_db * chest_bump - air_cut_db * air_shelf + tilt_curve
         eq_gain = torch.pow(10.0, eq_db / 20.0)
-        warped_mag = warped_mag * eq_gain
+        warped_mag *= eq_gain
 
         return torch.polar(warped_mag, warped_phase)
 
@@ -152,6 +153,7 @@ class MasculinizingPerturber(nn.Module):
         -------
         tuple[Tensor, Tensor]
             ``(perturbed_wav, pitch_shift_semitones)`` of shapes ``(B, T)`` and ``(B,)``.
+
         """
         if not self.feat_cfg.enable_masculinizing_perturbation:
             return wav, torch.zeros(wav.shape[0], device=wav.device, dtype=torch.float32)
@@ -222,11 +224,11 @@ class MasculinizingPerturber(nn.Module):
             # Preserve overall RMS energy so dynamics/expression aren't distorted
             src_rms = x.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-5)
             out_rms = y.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-5)
-            y = y * (src_rms / out_rms).clamp(0.3, 3.0)
+            y *= (src_rms / out_rms).clamp(0.3, 3.0)
 
             # Light microphone noise augmentation
             noise_level = torch.rand(bsz, 1, device=dev) * 0.004
-            y = y + torch.randn_like(y) * noise_level
+            y += torch.randn_like(y) * noise_level
             y = y.clamp(-0.99, 0.99)
 
             # Keep a small fraction completely unperturbed for identity calibration

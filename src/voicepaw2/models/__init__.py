@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from torch import nn
+from typing import TYPE_CHECKING
 
-from ..config import ArchName, AudioConfig, FeatureConfig, ModelConfig
 from .common import ModelOutput
 from .dual_formant import DualStreamFormantModel
 from .flow_instrument import FlowInstrumentModel
 from .harmonic_instrument import HarmonicInstrumentModel
+
+if TYPE_CHECKING:
+    from torch import nn
+
+    from voicepaw2.config import ArchName, AudioConfig, FeatureConfig, ModelConfig
 
 ALL_ARCHS: tuple[ArchName, ...] = (
     "harmonic_instrument",

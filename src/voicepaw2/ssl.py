@@ -41,17 +41,8 @@ class OptionalSSLAnchor(nn.Module):
     def _load_backbone(self) -> None:
         try:
             transformers = importlib.import_module("transformers")
-            auto_model = transformers.AutoModel
-            model = auto_model.from_pretrained(self.model_name)
-            model.eval()
-            for p in model.parameters():
-                p.requires_grad = False
-            self.model = model
-            cfg = getattr(model, "config", None)
-            if cfg is not None and hasattr(cfg, "hidden_size"):
-                self.output_dim = int(cfg.hidden_size)
-            logger.info("Loaded optional SSL anchor: %s (dim=%d)", self.model_name, self.output_dim)
-        except Exception:
+            model = transformers.AutoModel.from_pretrained(self.model_name)
+        except (ImportError, OSError, RuntimeError, ValueError):
             logger.warning(
                 "Optional SSL anchor '%s' unavailable (install `transformers` to enable); "
                 "continuing with pure DSP instrument bus.",
@@ -59,6 +50,16 @@ class OptionalSSLAnchor(nn.Module):
             )
             self.enabled = False
             self.model = None
+            return
+
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad = False
+        self.model = model
+        cfg = getattr(model, "config", None)
+        if cfg is not None and hasattr(cfg, "hidden_size"):
+            self.output_dim = int(cfg.hidden_size)
+        logger.info("Loaded optional SSL anchor: %s (dim=%d)", self.model_name, self.output_dim)
 
     @torch.no_grad()
     def forward(self, wav: Tensor, target_frames: int) -> Tensor | None:

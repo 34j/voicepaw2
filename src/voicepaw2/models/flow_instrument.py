@@ -10,12 +10,12 @@ Models the full cute-anime acoustic distribution via Flow Matching with an optio
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ..config import AudioConfig, FeatureConfig, ModelConfig
 from .common import (
     F0AwareRegisterConditioner,
     GenderSpeakerAdversarialHead,
@@ -24,6 +24,9 @@ from .common import (
     NSFiSTFTHead,
     OptionalConditionBus,
 )
+
+if TYPE_CHECKING:
+    from voicepaw2.config import AudioConfig, FeatureConfig, ModelConfig
 
 
 class SinusoidalTimeEmbedding(nn.Module):
@@ -89,7 +92,7 @@ class AdaLNDiTBlock(nn.Module):
         v = v.transpose(1, 2)
         attn = F.scaled_dot_product_attention(q, k, v, is_causal=self.causal)
         attn = attn.transpose(1, 2).reshape(bsz, seq_len, dim)
-        x = x + gate1 * self.proj(attn)
+        x += gate1 * self.proj(attn)
 
         h2 = self.norm2(x) * (1.0 + scale2) + shift2
         return x + gate2 * self.ffn(h2)
@@ -134,12 +137,10 @@ class FlowInstrumentModel(nn.Module):
         self.time_emb = SinusoidalTimeEmbedding(dim)
         self.dt_emb = SinusoidalTimeEmbedding(dim)
         self.mel_in = nn.Linear(self.n_mels + model_cfg.bottleneck_dim, dim)
-        self.dit_blocks = nn.ModuleList(
-            [
-                AdaLNDiTBlock(dim=dim, num_heads=model_cfg.flow_heads, causal=model_cfg.causal)
-                for _ in range(model_cfg.flow_layers)
-            ]
-        )
+        self.dit_blocks = nn.ModuleList([
+            AdaLNDiTBlock(dim=dim, num_heads=model_cfg.flow_heads, causal=model_cfg.causal)
+            for _ in range(model_cfg.flow_layers)
+        ])
         self.mel_out = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, self.n_mels))
 
         # Lightweight ConvNeXt + NSF-iSTFT vocoder mapping generated mel -> waveform
@@ -147,19 +148,17 @@ class FlowInstrumentModel(nn.Module):
         self.voc_dim = voc_dim
         self.voc_in = nn.Conv1d(self.n_mels, voc_dim, kernel_size=3, padding=1)
         self.voc_cond_proj = nn.Conv1d(dim, voc_dim, kernel_size=1)
-        self.voc_blocks = nn.ModuleList(
-            [
-                MatryoshkaConvNeXtBlock(
-                    dim=voc_dim,
-                    cond_dim=voc_dim,
-                    kernel_size=7,
-                    dilation=1 if i % 2 == 0 else 2,
-                    causal=model_cfg.causal,
-                    lookahead_frames=model_cfg.lookahead_frames if i == 0 else 0,
-                )
-                for i in range(4)
-            ]
-        )
+        self.voc_blocks = nn.ModuleList([
+            MatryoshkaConvNeXtBlock(
+                dim=voc_dim,
+                cond_dim=voc_dim,
+                kernel_size=7,
+                dilation=1 if i % 2 == 0 else 2,
+                causal=model_cfg.causal,
+                lookahead_frames=model_cfg.lookahead_frames if i == 0 else 0,
+            )
+            for i in range(4)
+        ])
         self.head = NSFiSTFTHead(
             in_dim=voc_dim,
             audio_cfg=audio_cfg,
@@ -203,7 +202,7 @@ class FlowInstrumentModel(nn.Module):
         for i in range(steps):
             t = torch.full((bsz,), i * dt_val, device=bottleneck.device, dtype=torch.float32)
             v = self.predict_velocity(x, bottleneck, reg_cond, t, dt, active_layers=active_layers)
-            x = x + dt_val * v
+            x += dt_val * v
         return x
 
     def forward(
@@ -257,7 +256,7 @@ class FlowInstrumentModel(nn.Module):
         )
 
         # Elastic depth slicing for Matryoshka scale
-        active_layers = max(2, int(round(len(self.dit_blocks) * width_scale)))
+        active_layers = max(2, round(len(self.dit_blocks) * width_scale))
         active_layers = min(active_layers, len(self.dit_blocks))
 
         flow_loss: Tensor | None = None

@@ -111,7 +111,9 @@ def _trim_silence(wav: np.ndarray, sr: int, top_db: float = 38.0) -> np.ndarray:
     return wav[start:end]
 
 
-def _estimate_clip_f0_hz(wav: np.ndarray, sr: int, f0_min: float = 60.0, f0_max: float = 900.0) -> np.ndarray:
+def _estimate_clip_f0_hz(
+    wav: np.ndarray, sr: int, f0_min: float = 60.0, f0_max: float = 900.0
+) -> np.ndarray:
     """Fast numpy autocorrelation pitch estimator for speaker register statistics."""
     win = int(sr * 0.04)
     hop = int(sr * 0.02)
@@ -132,7 +134,7 @@ def _estimate_clip_f0_hz(wav: np.ndarray, sr: int, f0_min: float = 60.0, f0_max:
         rms = float(np.sqrt(np.mean(seg**2)))
         if rms < 0.015:
             continue
-        seg = seg - np.mean(seg)
+        seg -= np.mean(seg)
         spec = np.fft.rfft(seg, n=fft_n)
         acf = np.fft.irfft(spec * np.conj(spec), n=fft_n)[: win // 2]
         if acf[0] <= 1e-8:
@@ -194,6 +196,7 @@ def prepare_genshin_dataset(
     -------
     Path
         Path to generated ``manifest.json``.
+
     """
     out_root = Path(output_dir)
     wav_root = out_root / "wavs"
@@ -231,7 +234,7 @@ def prepare_genshin_dataset(
                     filename=archive_rel,
                 )
             )
-        except Exception as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Skipping speaker %s (download failed: %s)", speaker_name, exc)
             continue
 
@@ -250,7 +253,8 @@ def prepare_genshin_dataset(
                 try:
                     raw = zf.read(member)
                     audio, orig_sr = sf.read(io.BytesIO(raw), dtype="float32")
-                except Exception:
+                except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+                    logger.debug("Skipping unreadable clip %s: %s", member, exc)
                     continue
 
                 if audio.ndim > 1:
@@ -273,7 +277,7 @@ def prepare_genshin_dataset(
                     try:
                         meta_j = json.loads(zf.read(json_member).decode("utf-8"))
                         text = str(meta_j.get("transcription", ""))
-                    except Exception:
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                         text = ""
 
                 out_wav = spk_dir / f"{idx:05d}.wav"
@@ -289,17 +293,15 @@ def prepare_genshin_dataset(
                     all_f0.append(f0_vals)
 
                 total_sec += dur
-                clip_records.append(
-                    {
-                        "path": str(out_wav.relative_to(out_root)),
-                        "speaker": speaker_name,
-                        "speaker_id": spk_id,
-                        "gender": gender,
-                        "is_female": gender == "female",
-                        "duration": round(dur, 3),
-                        "text": text,
-                    }
-                )
+                clip_records.append({
+                    "path": str(out_wav.relative_to(out_root)),
+                    "speaker": speaker_name,
+                    "speaker_id": spk_id,
+                    "gender": gender,
+                    "is_female": gender == "female",
+                    "duration": round(dur, 3),
+                    "text": text,
+                })
 
         if cleanup_zips:
             try:
