@@ -4,7 +4,7 @@ requires = [ "setuptools>=77.0.3" ]
 
 [project]
 name = "voicepaw2"
-version = "1.2.1"
+version = "1.3.0"
 description = "Realtime Voice Conversion"
 readme = "README.md"
 license = "MIT"
