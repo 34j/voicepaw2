@@ -24,7 +24,17 @@ classifiers = [
   "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
+  "accelerate>=1.5",
   "cyclopts",
+  "huggingface-hub>=0.29",
+  "numpy>=2",
+  "pillow>=11",
+  "safetensors>=0.5",
+  "scipy>=1.14",
+  "soundfile>=0.13",
+  "tensorboard>=2.18",
+  "torch>=2.6",
+  "tqdm>=4.67",
 ]
 urls."Bug Tracker" = "https://github.com/34j/voicepaw2/issues"
 urls.Changelog = "https://github.com/34j/voicepaw2/blob/main/CHANGELOG.md"

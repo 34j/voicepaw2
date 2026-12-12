@@ -10,4 +10,4 @@ def test_can_run_as_python_module():
         capture_output=True,
     )
     assert result.returncode == 0
-    assert b"Add the arguments and print the result." in result.stdout
+    assert b"Realtime musical-instrument Japanese voice conversion." in result.stdout

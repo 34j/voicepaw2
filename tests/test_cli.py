@@ -2,12 +2,15 @@ import subprocess
 import sys
 
 
-def test_add_command():
-    """The CLI adds two numbers."""
+def test_cli_help():
+    """The CLI exposes expected subcommands."""
     result = subprocess.run(
-        [sys.executable, "-m", "voicepaw2", "1", "1"],
+        [sys.executable, "-m", "voicepaw2", "--help"],
         check=True,
         capture_output=True,
         text=True,
     )
-    assert result.stdout.strip() == "2"
+    assert "prepare" in result.stdout
+    assert "train" in result.stdout
+    assert "arena" in result.stdout
+    assert "convert" in result.stdout
