@@ -105,7 +105,8 @@ class TrainConfig:
     compile_model: bool = False
     log_every: int = 50
     val_every: int = 2000
-    save_every: int = 5000
+    save_every: int = 2000
+    resume: bool = True
     seed: int = 42
     logger: LoggerBackend = "tensorboard"
     experiment_name: str = "voicepaw2"

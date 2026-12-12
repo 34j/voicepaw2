@@ -64,7 +64,8 @@ def train(
     use_matryoshka: bool = True,
     compile_model: bool = False,
     val_every: int = 2000,
-    save_every: int = 5000,
+    save_every: int = 2000,
+    resume: bool = True,
 ) -> None:
     """Train a single voicepaw2 model architecture."""
     _configure_logging()
@@ -80,6 +81,7 @@ def train(
         logger=logger,
         val_every=val_every,
         save_every=save_every,
+        resume=resume,
         audio=AudioConfig(),
         features=FeatureConfig(
             use_f0=use_f0,
@@ -110,7 +112,8 @@ def arena(
     use_ssl: bool = False,
     causal: bool = False,
     val_every: int = 2000,
-    save_every: int = 5000,
+    save_every: int = 2000,
+    resume: bool = True,
 ) -> None:
     """Train and compare all 3 distinct architectures side-by-side (sized for <=24h on L4)."""
     _configure_logging()
@@ -125,6 +128,7 @@ def arena(
         logger=logger,
         val_every=val_every,
         save_every=save_every,
+        resume=resume,
         audio=AudioConfig(),
         features=FeatureConfig(use_f0=use_f0, use_ssl=use_ssl),
         model=ModelConfig(causal=causal),

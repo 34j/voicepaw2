@@ -239,6 +239,45 @@ def test_end_to_end_arena_and_inference(tmp_path: Path):
     assert set(results.keys()) == set(ALL_ARCHS)
     for ckpt in results.values():
         assert ckpt.exists()
+        assert (ckpt.parent / "latest_state.pt").exists()
+
+    # Verify seamless checkpoint resume (step 2 -> 4) & skip when already done
+    cfg_resume = TrainConfig(
+        data_dir=str(data_dir),
+        output_dir=str(tmp_path / "runs"),
+        batch_size=2,
+        num_workers=0,
+        max_steps=4,
+        gan_start_step=1,
+        mixed_precision="no",
+        log_every=1,
+        val_every=4,
+        save_every=2,
+        resume=True,
+        logger="tensorboard",
+        audio=AudioConfig(segment_frames=16),
+        features=FeatureConfig(use_ssl=False),
+        model=ModelConfig(
+            arch="harmonic_instrument",
+            num_speakers=2,
+            hidden_dim=64,
+            bottleneck_dim=32,
+            num_layers=2,
+            flow_dim=64,
+            flow_layers=2,
+            flow_heads=4,
+        ),
+    )
+    resumed = run_arena(cfg_resume, archs=("harmonic_instrument",), steps_per_arch=4)
+    state = torch.load(
+        resumed["harmonic_instrument"].parent / "latest_state.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert state["step"] == 4
+    assert state["done"] is True
+    # Running again when already done should return immediately without error
+    run_arena(cfg_resume, archs=("harmonic_instrument",), steps_per_arch=4)
 
     # Verify safetensors loading + conversion on a male clip -> Nahida
     conv = VoiceConverter(results["harmonic_instrument"], device="cpu")

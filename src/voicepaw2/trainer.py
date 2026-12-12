@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.nn.functional as F
 from accelerate import Accelerator
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from torch import Tensor, nn
 from tqdm import tqdm
 
@@ -63,16 +63,86 @@ def _save_checkpoint(
     ckpt_dir = out_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     weights_path = ckpt_dir / f"{tag}.safetensors"
+    tmp_weights = ckpt_dir / f".{tag}.safetensors.tmp"
     state = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
-    save_file(state, str(weights_path))
+    save_file(state, str(tmp_weights))
+    tmp_weights.replace(weights_path)
     meta = {
         "config": asdict(cfg),
         "speakers": list(speakers.values()),
     }
-    (ckpt_dir / f"{tag}.json").write_text(
-        json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    meta_path = ckpt_dir / f"{tag}.json"
+    tmp_meta = ckpt_dir / f".{tag}.json.tmp"
+    tmp_meta.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_meta.replace(meta_path)
     return weights_path
+
+
+def _save_training_state(
+    *,
+    out_dir: Path,
+    step: int,
+    best_mel: float,
+    done: bool,
+    disc: nn.Module,
+    opt_g: torch.optim.Optimizer,
+    opt_d: torch.optim.Optimizer,
+) -> Path:
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    state_path = ckpt_dir / "latest_state.pt"
+    tmp_path = ckpt_dir / ".latest_state.pt.tmp"
+    payload = {
+        "step": step,
+        "best_mel": best_mel,
+        "done": done,
+        "disc": {k: v.detach().cpu() for k, v in disc.state_dict().items()},
+        "opt_g": opt_g.state_dict(),
+        "opt_d": opt_d.state_dict(),
+    }
+    torch.save(payload, tmp_path)
+    tmp_path.replace(state_path)
+    return state_path
+
+
+def _try_resume_training_state(
+    *,
+    out_dir: Path,
+    model: nn.Module,
+    disc: nn.Module,
+    opt_g: torch.optim.Optimizer,
+    opt_d: torch.optim.Optimizer,
+    device: torch.device,
+) -> tuple[int, float, bool]:
+    """Load latest safetensors weights + optimizer/discriminator state if present."""
+    ckpt_dir = out_dir / "checkpoints"
+    weights_path = ckpt_dir / "latest.safetensors"
+    state_path = ckpt_dir / "latest_state.pt"
+    if not weights_path.exists() or not state_path.exists():
+        return 0, float("inf"), False
+
+    try:
+        state_dict = load_file(str(weights_path), device="cpu")
+        model.load_state_dict(state_dict, strict=True)
+        payload = torch.load(state_path, map_location=device, weights_only=False)
+        disc.load_state_dict(payload["disc"], strict=True)
+        opt_g.load_state_dict(payload["opt_g"])
+        opt_d.load_state_dict(payload["opt_d"])
+        step = int(payload.get("step", 0))
+        best_mel = float(payload.get("best_mel", float("inf")))
+        done = bool(payload.get("done", False))
+        logger.info(
+            "Resumed %s from step=%d (best_mel=%.4f, done=%s)",
+            out_dir.name,
+            step,
+            best_mel,
+            done,
+        )
+    except (OSError, RuntimeError, KeyError, ValueError) as exc:
+        logger.warning("Failed to resume checkpoint in %s (%s); starting fresh.", ckpt_dir, exc)
+        return 0, float("inf"), False
+    else:
+        return step, best_mel, done
 
 
 def _prepare_batch_inputs(
@@ -299,8 +369,32 @@ def train_model(cfg: TrainConfig) -> Path:
     step = 0
     best_mel = float("inf")
     last_ckpt = out_dir / "checkpoints" / "latest.safetensors"
+
+    if cfg.resume:
+        resumed_step, resumed_best, _was_done = _try_resume_training_state(
+            out_dir=out_dir,
+            model=accelerator.unwrap_model(model),
+            disc=accelerator.unwrap_model(disc),
+            opt_g=opt_g,
+            opt_d=opt_d,
+            device=device,
+        )
+        step = resumed_step
+        best_mel = resumed_best
+        if step >= cfg.max_steps:
+            logger.info(
+                "Architecture %s already reached step %d/%d; skipping.",
+                cfg.model.arch,
+                step,
+                cfg.max_steps,
+            )
+            if exp_logger is not None:
+                exp_logger.close()
+            return last_ckpt
+
     pbar = tqdm(
         total=cfg.max_steps,
+        initial=step,
         desc=f"train[{cfg.model.arch}]",
         disable=not accelerator.is_main_process,
     )
@@ -545,6 +639,15 @@ def train_model(cfg: TrainConfig) -> Path:
         if (step % cfg.save_every == 0 or step == cfg.max_steps) and accelerator.is_main_process:
             last_ckpt = _save_checkpoint(
                 accelerator.unwrap_model(model), cfg, train_ds.speakers, out_dir, "latest"
+            )
+            _save_training_state(
+                out_dir=out_dir,
+                step=step,
+                best_mel=best_mel,
+                done=step >= cfg.max_steps,
+                disc=accelerator.unwrap_model(disc),
+                opt_g=opt_g,
+                opt_d=opt_d,
             )
 
     pbar.close()

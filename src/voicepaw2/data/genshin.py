@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -155,6 +156,163 @@ def _resample_audio(wav: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray
     return resample_poly(wav, target_sr // g, orig_sr // g).astype(np.float32)
 
 
+def _prepare_single_speaker(
+    *,
+    spk_id: int,
+    speaker_name: str,
+    gender: str,
+    out_root: Path,
+    wav_root: Path,
+    target_sr: int,
+    max_clips_per_speaker: int,
+    val_clips_per_speaker: int,
+    min_duration: float,
+    max_duration: float,
+    cleanup_zips: bool,
+) -> tuple[SpeakerMeta, list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Download, extract, resample, and compute F0 stats for one speaker (resumable)."""
+    spk_dir = wav_root / speaker_name
+    spk_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = spk_dir / "_speaker_cache.json"
+
+    if cache_file.exists():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            meta_d = dict(cached["meta"])
+            meta_d["speaker_id"] = spk_id
+            for rec in cached["train"]:
+                rec["speaker_id"] = spk_id
+            for rec in cached["val"]:
+                rec["speaker_id"] = spk_id
+            return SpeakerMeta(**meta_d), cached["train"], cached["val"]
+        except (OSError, KeyError, ValueError, json.JSONDecodeError):
+            pass
+
+    archive_rel = f"speaker-archives/Japanese/501-plus/{speaker_name}.zip"
+    try:
+        zip_path = Path(
+            hf_hub_download(
+                repo_id=DATASET_REPO_ID,
+                repo_type="dataset",
+                filename=archive_rel,
+            )
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("Skipping speaker %s (download failed: %s)", speaker_name, exc)
+        return None
+
+    clip_records: list[dict[str, Any]] = []
+    all_f0: list[np.ndarray] = []
+    total_sec = 0.0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        name_set = set(zf.namelist())
+        wav_names = sorted(n for n in name_set if n.endswith(".wav"))
+        if len(wav_names) > max_clips_per_speaker:
+            stride = len(wav_names) / max_clips_per_speaker
+            wav_names = [wav_names[int(i * stride)] for i in range(max_clips_per_speaker)]
+
+        for idx, member in enumerate(wav_names):
+            try:
+                raw = zf.read(member)
+                audio, orig_sr = sf.read(io.BytesIO(raw), dtype="float32")
+            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+                logger.debug("Skipping unreadable clip %s: %s", member, exc)
+                continue
+
+            if audio.ndim > 1:
+                audio = audio.mean(axis=1)
+            audio = _resample_audio(audio, int(orig_sr), target_sr)
+            audio = _trim_silence(audio, target_sr)
+            dur = len(audio) / target_sr
+            if dur < min_duration or dur > max_duration:
+                continue
+
+            peak = float(np.max(np.abs(audio)))
+            if peak < 1e-3:
+                continue
+            audio = (audio / peak) * 0.89
+
+            text = ""
+            json_member = member[:-4] + ".json"
+            if json_member in name_set:
+                try:
+                    meta_j = json.loads(zf.read(json_member).decode("utf-8"))
+                    text = str(meta_j.get("transcription", ""))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    text = ""
+
+            out_wav = spk_dir / f"{idx:05d}.wav"
+            sf.write(out_wav, audio, target_sr, subtype="PCM_16")
+
+            f0_vals = _estimate_clip_f0_hz(
+                audio,
+                target_sr,
+                f0_min=65.0 if gender == "male" else 130.0,
+                f0_max=360.0 if gender == "male" else 850.0,
+            )
+            if len(f0_vals) > 0:
+                all_f0.append(f0_vals)
+
+            total_sec += dur
+            clip_records.append({
+                "path": str(out_wav.relative_to(out_root)),
+                "speaker": speaker_name,
+                "speaker_id": spk_id,
+                "gender": gender,
+                "is_female": gender == "female",
+                "duration": round(dur, 3),
+                "text": text,
+            })
+
+    if cleanup_zips:
+        try:
+            resolved = zip_path.resolve()
+            zip_path.unlink(missing_ok=True)
+            if resolved != zip_path:
+                resolved.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if not clip_records:
+        logger.warning("No valid clips extracted for %s", speaker_name)
+        return None
+
+    if all_f0:
+        cat_f0 = np.concatenate(all_f0)
+        log_f0 = np.log(np.clip(cat_f0, 50.0, 1000.0))
+        f0_log_mean = float(np.mean(log_f0))
+        f0_log_std = float(max(0.08, np.std(log_f0)))
+        f0_med = float(np.median(cat_f0))
+    else:
+        f0_med = 300.0 if gender == "female" else 125.0
+        f0_log_mean = math.log(f0_med)
+        f0_log_std = 0.22
+
+    n_val = min(val_clips_per_speaker, max(1, len(clip_records) // 20))
+    val_part = clip_records[:n_val]
+    train_part = clip_records[n_val:]
+    meta = SpeakerMeta(
+        speaker_id=spk_id,
+        name=speaker_name,
+        gender=gender,
+        num_train=len(train_part),
+        num_val=len(val_part),
+        total_seconds=round(total_sec, 1),
+        f0_log_mean=round(f0_log_mean, 4),
+        f0_log_std=round(f0_log_std, 4),
+        f0_median_hz=round(f0_med, 1),
+    )
+    cache_file.write_text(
+        json.dumps(
+            {"meta": asdict(meta), "train": train_part, "val": val_part},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return meta, train_part, val_part
+
+
 def prepare_genshin_dataset(
     output_dir: str | Path,
     preset: str = "balanced",
@@ -166,38 +324,9 @@ def prepare_genshin_dataset(
     min_duration: float = 1.2,
     max_duration: float = 15.0,
     cleanup_zips: bool = True,
+    max_workers: int = 4,
 ) -> Path:
-    """Download curated Japanese Genshin Voice speaker ZIPs and prepare 24 kHz corpus.
-
-    Parameters
-    ----------
-    output_dir : str | Path
-        Destination directory for processed WAVs and ``manifest.json``.
-    preset : str
-        One of ``"compact"``, ``"balanced"``, ``"full_anime"``.
-    female_speakers : list[str] | None
-        Optional explicit override for cute anime female speakers.
-    male_speakers : list[str] | None
-        Optional explicit override for deep male speakers.
-    target_sr : int
-        Output sample rate in Hz (default 24000).
-    max_clips_per_speaker : int
-        Cap per speaker to keep disk usage balanced (especially for Paimon).
-    val_clips_per_speaker : int
-        Number of clips held out per speaker for validation and live audio logging.
-    min_duration : float
-        Minimum trimmed clip length in seconds.
-    max_duration : float
-        Maximum trimmed clip length in seconds.
-    cleanup_zips : bool
-        Delete cached Hugging Face zip blob after extraction to save Colab disk space.
-
-    Returns
-    -------
-    Path
-        Path to generated ``manifest.json``.
-
-    """
+    """Download curated Japanese Genshin Voice speaker ZIPs and prepare 24 kHz corpus."""
     out_root = Path(output_dir)
     wav_root = out_root / "wavs"
     wav_root.mkdir(parents=True, exist_ok=True)
@@ -215,138 +344,45 @@ def prepare_genshin_dataset(
         *((name, "male") for name in male_list),
     ]
 
+    results_by_id: dict[int, tuple[SpeakerMeta, list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        future_map = {
+            pool.submit(
+                _prepare_single_speaker,
+                spk_id=spk_id,
+                speaker_name=speaker_name,
+                gender=gender,
+                out_root=out_root,
+                wav_root=wav_root,
+                target_sr=target_sr,
+                max_clips_per_speaker=max_clips_per_speaker,
+                val_clips_per_speaker=val_clips_per_speaker,
+                min_duration=min_duration,
+                max_duration=max_duration,
+                cleanup_zips=cleanup_zips,
+            ): (spk_id, speaker_name)
+            for spk_id, (speaker_name, gender) in enumerate(speaker_plan)
+        }
+        pbar = tqdm(
+            as_completed(future_map),
+            total=len(future_map),
+            desc="Preparing Genshin Japanese speakers",
+        )
+        for fut in pbar:
+            spk_id, spk_name = future_map[fut]
+            pbar.set_postfix(speaker=spk_name)
+            res = fut.result()
+            if res is not None:
+                results_by_id[spk_id] = res
+
     train_items: list[dict[str, Any]] = []
     val_items: list[dict[str, Any]] = []
     speakers_meta: list[SpeakerMeta] = []
-
-    pbar = tqdm(speaker_plan, desc="Preparing Genshin Japanese speakers")
-    for spk_id, (speaker_name, gender) in enumerate(pbar):
-        pbar.set_postfix(speaker=speaker_name, gender=gender)
-        spk_dir = wav_root / speaker_name
-        spk_dir.mkdir(parents=True, exist_ok=True)
-
-        archive_rel = f"speaker-archives/Japanese/501-plus/{speaker_name}.zip"
-        try:
-            zip_path = Path(
-                hf_hub_download(
-                    repo_id=DATASET_REPO_ID,
-                    repo_type="dataset",
-                    filename=archive_rel,
-                )
-            )
-        except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("Skipping speaker %s (download failed: %s)", speaker_name, exc)
-            continue
-
-        clip_records: list[dict[str, Any]] = []
-        all_f0: list[np.ndarray] = []
-        total_sec = 0.0
-
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            wav_names = sorted(n for n in zf.namelist() if n.endswith(".wav"))
-            # Deterministic stride subsampling if speaker has > max_clips_per_speaker
-            if len(wav_names) > max_clips_per_speaker:
-                stride = len(wav_names) / max_clips_per_speaker
-                wav_names = [wav_names[int(i * stride)] for i in range(max_clips_per_speaker)]
-
-            for idx, member in enumerate(wav_names):
-                try:
-                    raw = zf.read(member)
-                    audio, orig_sr = sf.read(io.BytesIO(raw), dtype="float32")
-                except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
-                    logger.debug("Skipping unreadable clip %s: %s", member, exc)
-                    continue
-
-                if audio.ndim > 1:
-                    audio = audio.mean(axis=1)
-                audio = _resample_audio(audio, int(orig_sr), target_sr)
-                audio = _trim_silence(audio, target_sr)
-                dur = len(audio) / target_sr
-                if dur < min_duration or dur > max_duration:
-                    continue
-
-                peak = float(np.max(np.abs(audio)))
-                if peak < 1e-3:
-                    continue
-                audio = (audio / peak) * 0.89
-
-                # Extract optional transcription from sibling json if present
-                text = ""
-                json_member = member[:-4] + ".json"
-                if json_member in zf.namelist():
-                    try:
-                        meta_j = json.loads(zf.read(json_member).decode("utf-8"))
-                        text = str(meta_j.get("transcription", ""))
-                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                        text = ""
-
-                out_wav = spk_dir / f"{idx:05d}.wav"
-                sf.write(out_wav, audio, target_sr, subtype="PCM_16")
-
-                f0_vals = _estimate_clip_f0_hz(
-                    audio,
-                    target_sr,
-                    f0_min=65.0 if gender == "male" else 130.0,
-                    f0_max=360.0 if gender == "male" else 850.0,
-                )
-                if len(f0_vals) > 0:
-                    all_f0.append(f0_vals)
-
-                total_sec += dur
-                clip_records.append({
-                    "path": str(out_wav.relative_to(out_root)),
-                    "speaker": speaker_name,
-                    "speaker_id": spk_id,
-                    "gender": gender,
-                    "is_female": gender == "female",
-                    "duration": round(dur, 3),
-                    "text": text,
-                })
-
-        if cleanup_zips:
-            try:
-                resolved = zip_path.resolve()
-                zip_path.unlink(missing_ok=True)
-                if resolved != zip_path:
-                    resolved.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-        if not clip_records:
-            logger.warning("No valid clips extracted for %s", speaker_name)
-            continue
-
-        # Compute speaker log-F0 distribution
-        if all_f0:
-            cat_f0 = np.concatenate(all_f0)
-            log_f0 = np.log(np.clip(cat_f0, 50.0, 1000.0))
-            f0_log_mean = float(np.mean(log_f0))
-            f0_log_std = float(max(0.08, np.std(log_f0)))
-            f0_med = float(np.median(cat_f0))
-        else:
-            f0_med = 300.0 if gender == "female" else 125.0
-            f0_log_mean = math.log(f0_med)
-            f0_log_std = 0.22
-
-        n_val = min(val_clips_per_speaker, max(1, len(clip_records) // 20))
-        val_part = clip_records[:n_val]
-        train_part = clip_records[n_val:]
-
-        val_items.extend(val_part)
-        train_items.extend(train_part)
-        speakers_meta.append(
-            SpeakerMeta(
-                speaker_id=spk_id,
-                name=speaker_name,
-                gender=gender,
-                num_train=len(train_part),
-                num_val=len(val_part),
-                total_seconds=round(total_sec, 1),
-                f0_log_mean=round(f0_log_mean, 4),
-                f0_log_std=round(f0_log_std, 4),
-                f0_median_hz=round(f0_med, 1),
-            )
-        )
+    for spk_id in sorted(results_by_id):
+        meta, tr, va = results_by_id[spk_id]
+        speakers_meta.append(meta)
+        train_items.extend(tr)
+        val_items.extend(va)
 
     manifest = {
         "dataset": DATASET_REPO_ID,

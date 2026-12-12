@@ -214,3 +214,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Training data, runs, and Colab retrieved artifacts
+data/
+runs/
+colab_runs/
