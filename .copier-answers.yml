@@ -1,0 +1,21 @@
+# Changes here will be overwritten by Copier
+_commit: 766638c
+_src_path: gh:34j/pypackage-template-fork
+copyright_year: '2026'
+documentation: true
+github_app_installation_ids: ''
+github_user: 34j
+has_cli: true
+initial_commit: true
+module_name: voicepaw2
+open_source_license: MIT
+open_with_editor: false
+project_name: voicepaw2
+project_short_description: Realtime Voice Conversion
+project_slug: voicepaw2
+run_uv_sync: true
+setup_github: true
+setup_pre_commit: false
+user_name: 34j
+version: 0.0.0
+
