@@ -210,6 +210,7 @@ def bootstrap_and_launch_training(
     steps_per_arch: int,
     gan_start_step: int,
     batch_size: int,
+    auto_batch_size: bool,
     save_every: int,
     val_every: int,
     max_clips_per_speaker: int,
@@ -229,6 +230,7 @@ def bootstrap_and_launch_training(
             f"--steps-per-arch {steps_per_arch} "
             f"--gan-start-step {gan_start_step} "
             f"--batch-size {batch_size} "
+            f"{'--auto-batch-size' if auto_batch_size else '--no-auto-batch-size'} "
             f"--save-every {save_every} "
             f"--val-every {val_every} "
             f"--mixed-precision bf16 "
@@ -244,6 +246,7 @@ def bootstrap_and_launch_training(
             f"--max-steps {steps_per_arch} "
             f"--gan-start-step {gan_start_step} "
             f"--batch-size {batch_size} "
+            f"{'--auto-batch-size' if auto_batch_size else '--no-auto-batch-size'} "
             f"--save-every {save_every} "
             f"--val-every {val_every} "
             f"--mixed-precision bf16 "
@@ -478,6 +481,7 @@ def watch_forever(args: argparse.Namespace, hf_token: str | None) -> None:
                 steps_per_arch=args.steps_per_arch,
                 gan_start_step=args.gan_start_step,
                 batch_size=args.batch_size,
+                auto_batch_size=args.auto_batch_size,
                 save_every=args.save_every,
                 val_every=args.val_every,
                 max_clips_per_speaker=args.max_clips_per_speaker,
@@ -530,6 +534,12 @@ def main() -> None:
     parser.add_argument("--steps-per-arch", type=int, default=35_000)
     parser.add_argument("--gan-start-step", type=int, default=8_000)
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument(
+        "--auto-batch-size",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Automatically probe largest safe batch size up to ~80%% VRAM (default: True).",
+    )
     parser.add_argument("--save-every", type=int, default=1500)
     parser.add_argument("--val-every", type=int, default=1500)
     parser.add_argument("--max-clips-per-speaker", type=int, default=900)
@@ -613,6 +623,7 @@ def main() -> None:
             steps_per_arch=args.steps_per_arch,
             gan_start_step=args.gan_start_step,
             batch_size=args.batch_size,
+            auto_batch_size=args.auto_batch_size,
             save_every=args.save_every,
             val_every=args.val_every,
             max_clips_per_speaker=args.max_clips_per_speaker,

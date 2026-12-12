@@ -274,6 +274,133 @@ def _run_validation(
     return metrics
 
 
+def _probe_max_batch_size(
+    *,
+    cfg: TrainConfig,
+    model: nn.Module,
+    disc: nn.Module,
+    extractor: InstrumentFeatureExtractor,
+    perturber: MasculinizingPerturber,
+    mel_loss_fn: AnimeClarityMelLoss,
+    stft_loss_fn: MultiResolutionSTFTLoss,
+    expr_loss_fn: ExpressionPreservationLoss,
+    accelerator: Accelerator,
+    device: torch.device,
+) -> int:
+    """Probe the largest safe batch size under worst-case Stage-2 GAN + Matryoshka VRAM."""
+    if not cfg.auto_batch_size or device.type != "cuda":
+        return cfg.batch_size
+
+    total_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+    budget_bytes = int(total_bytes * cfg.target_vram_fraction)
+
+    base_grid = [cfg.batch_size, 24, 32, 40, 48, 56, 64, 80, 96]
+    candidates = sorted({b for b in base_grid if cfg.batch_size <= b <= cfg.max_batch_size})
+    if not candidates:
+        return cfg.batch_size
+
+    best_bs = cfg.batch_size
+    best_peak_gb = 0.0
+    model.train()
+    disc.train()
+
+    for bs in candidates:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+        try:
+            wav_clean = torch.randn(bs, cfg.audio.segment_samples, device=device) * 0.2
+            spk_id = torch.zeros(bs, device=device, dtype=torch.long)
+            is_female = torch.ones(bs, device=device, dtype=torch.long)
+            if bs >= 2:
+                is_female[-1] = 0
+
+            wav_src, shift_st = perturber(wav_clean, is_female=is_female)
+            src_feats = extractor.extract_spectral_and_expression(wav_src)
+            tgt_feats = extractor.extract_spectral_and_expression(wav_clean)
+            yin_aligned = shift_yingram_semitones(src_feats["yingram"], -shift_st, cfg.audio)
+
+            with accelerator.autocast():
+                out_full: ModelOutput = model(
+                    whitened=src_feats["whitened"],
+                    yingram=yin_aligned,
+                    log_mag=src_feats["log_mag"],
+                    target_f0=tgt_feats["f0"],
+                    uv=tgt_feats["uv"],
+                    rms=tgt_feats["rms"],
+                    hnr=tgt_feats["hnr"],
+                    flux=src_feats["flux"],
+                    speaker_id=spk_id,
+                    ssl_feat=None,
+                    target_mel=tgt_feats["mel"],
+                    width_scale=1.0,
+                    pitch_lock=cfg.features.pitch_lock_default,
+                )
+                r_logits, r_fmaps = disc(wav_clean)
+                f_logits, f_fmaps = disc(out_full.wav)
+                loss = (
+                    mel_loss_fn(out_full.wav, wav_clean)
+                    + stft_loss_fn(out_full.wav, wav_clean)
+                    + expr_loss_fn(out_full.wav, wav_clean)
+                    + hinge_disc_loss(r_logits, f_logits)
+                    + hinge_gen_loss(f_logits)
+                    + feature_matching_loss(r_fmaps, f_fmaps)
+                )
+                if out_full.flow_loss is not None:
+                    loss = loss + out_full.flow_loss
+                if cfg.model.use_matryoshka:
+                    out_sub: ModelOutput = model(
+                        whitened=src_feats["whitened"],
+                        yingram=yin_aligned,
+                        log_mag=src_feats["log_mag"],
+                        target_f0=tgt_feats["f0"],
+                        uv=tgt_feats["uv"],
+                        rms=tgt_feats["rms"],
+                        hnr=tgt_feats["hnr"],
+                        flux=src_feats["flux"],
+                        speaker_id=spk_id,
+                        ssl_feat=None,
+                        target_mel=tgt_feats["mel"],
+                        width_scale=0.5,
+                        pitch_lock=cfg.features.pitch_lock_default,
+                        force_drop_ssl=True,
+                        grl_lambda=0.0,
+                    )
+                    loss = loss + mel_loss_fn(out_sub.wav, out_full.wav.detach())
+            accelerator.backward(loss)
+            model.zero_grad(set_to_none=True)
+            disc.zero_grad(set_to_none=True)
+            torch.cuda.synchronize(device)
+            peak = int(torch.cuda.max_memory_allocated(device))
+            peak_gb = peak / 1e9
+            logger.info(
+                "Auto-batch probe B=%d -> peak=%.2f GB / %.2f GB (budget=%.2f GB)",
+                bs,
+                peak_gb,
+                total_bytes / 1e9,
+                budget_bytes / 1e9,
+            )
+            if peak <= budget_bytes:
+                best_bs = bs
+                best_peak_gb = peak_gb
+            else:
+                break
+        except torch.cuda.OutOfMemoryError:
+            logger.info("Auto-batch probe B=%d -> OOM; keeping B=%d", bs, best_bs)
+            model.zero_grad(set_to_none=True)
+            disc.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            break
+
+    torch.cuda.empty_cache()
+    logger.info(
+        "Auto-batch-size selected B=%d (peak=%.2f GB / %.2f GB)",
+        best_bs,
+        best_peak_gb,
+        total_bytes / 1e9,
+    )
+    return best_bs
+
+
 def train_model(cfg: TrainConfig) -> Path:
     """Train a single voicepaw2 architecture using Accelerate + TensorBoard/MLflow."""
     torch.manual_seed(cfg.seed)
@@ -321,6 +448,31 @@ def train_model(cfg: TrainConfig) -> Path:
     mel_loss_fn = AnimeClarityMelLoss(cfg.audio).to(device)
     stft_loss_fn = MultiResolutionSTFTLoss().to(device)
     expr_loss_fn = ExpressionPreservationLoss(cfg.audio.hop_length).to(device)
+
+    # Probe optimal batch size for this GPU & architecture under worst-case Stage-2 VRAM
+    if cfg.auto_batch_size and device.type == "cuda":
+        probed_bs = _probe_max_batch_size(
+            cfg=cfg,
+            model=model,
+            disc=disc,
+            extractor=extractor,
+            perturber=perturber,
+            mel_loss_fn=mel_loss_fn,
+            stft_loss_fn=stft_loss_fn,
+            expr_loss_fn=expr_loss_fn,
+            accelerator=accelerator,
+            device=device,
+        )
+        if probed_bs != cfg.batch_size:
+            lr_scale = min(1.5, (probed_bs / max(cfg.batch_size, 1)) ** 0.5)
+            cfg.batch_size = probed_bs
+            for pg in opt_g.param_groups:
+                pg["lr"] = cfg.lr_g * lr_scale
+            for pg in opt_d.param_groups:
+                pg["lr"] = cfg.lr_d * lr_scale
+            train_loader, _val_loader, train_ds, val_ds = build_dataloaders(cfg)
+            train_loader = accelerator.prepare(train_loader)
+            logger.info("Rebuilt DataLoader with B=%d (lr_scale=%.2fx)", probed_bs, lr_scale)
 
     out_dir = Path(cfg.output_dir) / cfg.model.arch
     out_dir.mkdir(parents=True, exist_ok=True)

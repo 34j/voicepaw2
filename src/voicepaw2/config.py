@@ -94,6 +94,9 @@ class TrainConfig:
     data_dir: str = "data/genshin_ja"
     output_dir: str = "runs/voicepaw2"
     batch_size: int = 16
+    auto_batch_size: bool = False
+    max_batch_size: int = 64
+    target_vram_fraction: float = 0.80
     num_workers: int = 4
     max_steps: int = 120_000
     gan_start_step: int = 15_000
