@@ -75,7 +75,7 @@ def _colab_exec_python(
     )
 
 
-def _detect_gpu(session: str) -> str:
+def _detect_gpu(session: str, probes: int = 3) -> str:
     code = (
         "import subprocess\n"
         "out = subprocess.run(\n"
@@ -84,11 +84,19 @@ def _detect_gpu(session: str) -> str:
         ")\n"
         "print('GPU_INFO::' + out.stdout.strip())\n"
     )
-    res = _colab_exec_python(session, code, timeout=60.0)
-    for line in res.stdout.splitlines():
-        if line.startswith("GPU_INFO::"):
-            return line.split("GPU_INFO::", 1)[1].strip()
-    return f"UNKNOWN (rc={res.returncode}, stderr={res.stderr.strip()[:200]})"
+    last_err = "UNKNOWN"
+    for probe in range(1, probes + 1):
+        res = _colab_exec_python(session, code, timeout=60.0)
+        for line in res.stdout.splitlines():
+            if line.startswith("GPU_INFO::"):
+                val = line.split("GPU_INFO::", 1)[1].strip()
+                if val:
+                    return val
+        last_err = f"UNKNOWN (probe {probe}/{probes}, rc={res.returncode}, stderr={res.stderr.strip()[:160]})"
+        if probe < probes:
+            _log(f"GPU probe {probe}/{probes} transient failure ({last_err}); retrying in 10s...")
+            time.sleep(10.0)
+    return last_err
 
 
 def acquire_l4_session(
@@ -408,12 +416,12 @@ print("STATUS_JSON::" + json.dumps({
         if info is None:
             consecutive_errors += 1
             _log(
-                f"Poll #{tick}: failed to reach session (consecutive={consecutive_errors}, "
+                f"Poll #{tick}: failed to reach session (consecutive={consecutive_errors}/4, "
                 f"rc={res.returncode}, err={res.stderr.strip()[:160]})"
             )
-            if consecutive_errors >= 2:
+            if consecutive_errors >= 4:
                 return "DISCONNECTED"
-            time.sleep(20.0)
+            time.sleep(30.0)
             continue
 
         consecutive_errors = 0
