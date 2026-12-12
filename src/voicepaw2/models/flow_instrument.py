@@ -92,7 +92,7 @@ class AdaLNDiTBlock(nn.Module):
         v = v.transpose(1, 2)
         attn = F.scaled_dot_product_attention(q, k, v, is_causal=self.causal)
         attn = attn.transpose(1, 2).reshape(bsz, seq_len, dim)
-        x += gate1 * self.proj(attn)
+        x = x + gate1 * self.proj(attn)
 
         h2 = self.norm2(x) * (1.0 + scale2) + shift2
         return x + gate2 * self.ffn(h2)
@@ -202,7 +202,7 @@ class FlowInstrumentModel(nn.Module):
         for i in range(steps):
             t = torch.full((bsz,), i * dt_val, device=bottleneck.device, dtype=torch.float32)
             v = self.predict_velocity(x, bottleneck, reg_cond, t, dt, active_layers=active_layers)
-            x += dt_val * v
+            x = x + dt_val * v
         return x
 
     def forward(

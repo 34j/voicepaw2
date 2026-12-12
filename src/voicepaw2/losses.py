@@ -219,7 +219,7 @@ def hinge_gen_loss(fake_logits: list[Tensor]) -> Tensor:
     """Hinge GAN generator loss."""
     loss = fake_logits[0].new_zeros(())
     for f in fake_logits:
-        loss += (-f.float()).mean()
+        loss = loss + (-f.float()).mean()
     return loss / len(fake_logits)
 
 
@@ -232,6 +232,6 @@ def feature_matching_loss(
     count = 0
     for r_list, f_list in zip(real_fmaps, fake_fmaps, strict=True):
         for r, f in zip(r_list, f_list, strict=True):
-            loss += F.l1_loss(f.float(), r.detach().float())
+            loss = loss + F.l1_loss(f.float(), r.detach().float())
             count += 1
     return loss / max(count, 1)

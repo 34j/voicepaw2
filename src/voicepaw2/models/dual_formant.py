@@ -60,7 +60,7 @@ class DifferentiableFormantWarper(nn.Module):
             # Strict monotonic CDF in [0, 1] via softplus + cumulative sum
             deltas = F.softplus(delta_logits.float() + 0.5) + 1e-3  # (B, K, T)
             cdf = torch.cumsum(deltas, dim=1)
-            cdf /= cdf[:, -1:, :].clamp_min(1e-5)
+            cdf = cdf / cdf[:, -1:, :].clamp_min(1e-5)
             # Prepend 0 so frequency 0 maps cleanly to 0
             cdf = F.pad(cdf, (0, 0, 1, 0), value=0.0)  # (B, K+1, T)
 

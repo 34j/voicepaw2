@@ -56,7 +56,7 @@ docs = [
 
 [tool.ruff]
 extend = ".venv/ruff.toml"
-lint.extend-ignore = [ "DOC", "FBT001", "FBT002", "S311" ]
+lint.extend-ignore = [ "DOC", "FBT001", "FBT002", "PLR6104", "S311" ]
 lint.extend-per-file-ignores."scripts/**/*" = [ "E501", "INP001", "S404", "S603", "S607", "T201" ]
 lint.extend-per-file-ignores."src/voicepaw2/cli.py" = [ "T201" ]
 lint.extend-per-file-ignores."tests/**/*" = [ "S404", "S603" ]

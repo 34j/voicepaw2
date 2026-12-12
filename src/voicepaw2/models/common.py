@@ -190,7 +190,7 @@ class MatryoshkaConvNeXtBlock(nn.Module):
         h_t = F.linear(h_t, self.pw1.weight[:mid_c, :c], self.pw1.bias[:mid_c])
         h_t = F.gelu(h_t)
         h_t = F.linear(h_t, self.pw2.weight[:c, :mid_c], self.pw2.bias[:c])
-        h_t *= self.gamma[:c]
+        h_t = h_t * self.gamma[:c]
         return residual + h_t.transpose(1, 2)
 
 
@@ -296,13 +296,13 @@ class OptionalConditionBus(nn.Module):
         h = self.expr_proj(expr)
 
         if self.feat_cfg.use_whitened_articulation:
-            h += self.whitened_proj(whitened)
+            h = h + self.whitened_proj(whitened)
 
         # Optional Yingram plug-in
         if self.feat_cfg.use_yingram and yingram is not None:
-            h += self.yingram_proj(yingram)
+            h = h + self.yingram_proj(yingram)
         else:
-            h += self.null_yingram.expand(bsz, -1, n_frames)
+            h = h + self.null_yingram.expand(bsz, -1, n_frames)
 
         # Optional F0 plug-in with condition dropout during training
         use_f0_now = self.feat_cfg.use_f0 and (target_f0 is not None) and (not force_drop_f0)
@@ -318,9 +318,9 @@ class OptionalConditionBus(nn.Module):
                     h.dtype
                 )
                 f0_emb = keep * f0_emb + (1.0 - keep) * self.null_f0
-            h += f0_emb
+            h = h + f0_emb
         else:
-            h += self.null_f0.expand(bsz, -1, n_frames)
+            h = h + self.null_f0.expand(bsz, -1, n_frames)
 
         # Optional SSL semantic anchor with condition dropout during training
         use_ssl_now = (ssl_feat is not None) and (not force_drop_ssl)
@@ -331,9 +331,9 @@ class OptionalConditionBus(nn.Module):
                     torch.rand(bsz, 1, 1, device=h.device) >= self.feat_cfg.ssl_dropout_prob
                 ).to(h.dtype)
                 ssl_emb = keep * ssl_emb + (1.0 - keep) * self.null_ssl
-            h += ssl_emb
+            h = h + ssl_emb
         else:
-            h += self.null_ssl.expand(bsz, -1, n_frames)
+            h = h + self.null_ssl.expand(bsz, -1, n_frames)
 
         return self.fuse(h)
 
@@ -383,7 +383,7 @@ class HarmonicPlusNoiseNSF(nn.Module):
                 init_phase = torch.rand(bsz, 1, self.n_harmonics, device=f0_hz.device) * (
                     2.0 * math.pi
                 )
-                phase += init_phase
+                phase = phase + init_phase
 
             sines = torch.sin(phase) * nyq_mask
             harmonic = self.harmonic_weights(sines).squeeze(-1) * uv_up * pitch_lock

@@ -123,7 +123,7 @@ def test_all_architectures_forward_backward(arch: ArchName, causal: bool):
         assert torch.isfinite(out.wav).all()
         loss = out.wav.pow(2).mean()
         if out.flow_loss is not None:
-            loss += out.flow_loss
+            loss = loss + out.flow_loss
         loss.backward()
 
 

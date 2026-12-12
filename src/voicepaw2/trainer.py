@@ -383,12 +383,12 @@ def train_model(cfg: TrainConfig) -> Path:
             # Flow matching / MeanFlow auxiliary loss (for FlowInstrument)
             loss_flow_val = 0.0
             if out_full.flow_loss is not None:
-                loss_g += 10.0 * out_full.flow_loss
+                loss_g = loss_g + 10.0 * out_full.flow_loss
                 loss_flow_val = float(out_full.flow_loss.item())
 
             # Direct formant-warp guidance (for DualStreamFormantNet)
             if out_full.warped_log_mag is not None:
-                loss_g += 2.0 * F.l1_loss(
+                loss_g = loss_g + 2.0 * F.l1_loss(
                     out_full.warped_log_mag.float(), tgt_feats["log_mag"].float()
                 )
 
@@ -402,7 +402,7 @@ def train_model(cfg: TrainConfig) -> Path:
                 loss_spk = F.cross_entropy(out_full.adv_speaker_logits.float(), speaker_id)
                 loss_gen = F.cross_entropy(out_full.adv_gender_logits.float(), is_female)
                 loss_grl = loss_spk + 2.0 * loss_gen
-                loss_g += cfg.grl_loss_weight * loss_grl
+                loss_g = loss_g + cfg.grl_loss_weight * loss_grl
                 loss_grl_val = float(loss_grl.item())
 
             # Matryoshka Elastic Sub-Width + SSL-OFF In-Place Self-Distillation
@@ -431,7 +431,7 @@ def train_model(cfg: TrainConfig) -> Path:
                     loss_distill = mel_loss_fn(
                         out_sub.wav, out_full.wav.detach()
                     ) + 0.5 * F.l1_loss(out_sub.log_mag.float(), out_full.log_mag.detach().float())
-                    loss_g += cfg.distill_loss_weight * loss_distill
+                    loss_g = loss_g + cfg.distill_loss_weight * loss_distill
                     loss_distill_val = float(loss_distill.item())
 
             # Stage-2 GAN + Feature Matching + Cross-Gender Male->Cute-Anime Adversarial Realism
@@ -494,7 +494,7 @@ def train_model(cfg: TrainConfig) -> Path:
                         cg_logits, _ = disc(out_cg.wav)
                         loss_cg_adv = hinge_gen_loss(cg_logits)
                         loss_cg_expr = expr_loss_fn(out_cg.wav, wav_clean[m_idx])
-                        loss_g += cfg.cross_gender_adv_weight * (loss_cg_adv + loss_cg_expr)
+                        loss_g = loss_g + cfg.cross_gender_adv_weight * (loss_cg_adv + loss_cg_expr)
 
         accelerator.backward(loss_g)
         accelerator.clip_grad_norm_(model.parameters(), cfg.grad_clip)
