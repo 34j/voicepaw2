@@ -180,20 +180,22 @@ echo "VOICEPAW2_TRAINING_DONE" > /content/runs/voicepaw2/DONE
 ''')
 run_script.chmod(0o755)
 
-log_f = open("/content/runs/voicepaw2/train.log", "w")
+run_dir = Path("/content/runs/voicepaw2")
+run_dir.mkdir(parents=True, exist_ok=True)
+log_f = open(run_dir / "train.log", "w")
 proc = subprocess.Popen(
     ["bash", "/content/run_voicepaw2.sh"],
     stdout=log_f,
     stderr=subprocess.STDOUT,
     start_new_session=True,
 )
-Path("/content/runs/voicepaw2/train.pid").write_text(str(proc.pid))
+(run_dir / "train.pid").write_text(str(proc.pid))
 print(f"LAUNCHED_PID::{{proc.pid}}", flush=True)
 """
     print("[colab-l4] Bootstrapping environment and launching remote training...")
     res = _colab_exec_python(session, setup_code, timeout=600.0)
     print(res.stdout)
-    if res.returncode != 0:
+    if res.returncode != 0 or "LAUNCHED_PID::" not in res.stdout:
         print(res.stderr, file=sys.stderr)
         msg = f"Bootstrap failed on session '{session}' (rc={res.returncode})"
         raise RuntimeError(msg)
@@ -351,6 +353,14 @@ def main() -> None:
         "--acquire-only", action="store_true", help="Only acquire L4 and verify GPU"
     )
     parser.add_argument(
+        "--attach", action="store_true", help="Attach to an existing verified L4 session"
+    )
+    parser.add_argument(
+        "--retrieve-only",
+        action="store_true",
+        help="Pull latest checkpoints, TensorBoard logs, and samples from an existing session",
+    )
+    parser.add_argument(
         "--detach", action="store_true", help="Launch training on L4 and exit without polling"
     )
     parser.add_argument(
@@ -358,17 +368,22 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.retrieve_only:
+        retrieve_artifacts(args.session, Path(args.local_out_dir))
+        return
+
     # Read local HF token if present so Colab downloads fast without rate limits
     hf_token: str | None = None
     hf_token_file = Path.home() / ".cache" / "huggingface" / "token"
     if hf_token_file.exists():
         hf_token = hf_token_file.read_text(encoding="utf-8").strip() or None
 
-    acquire_l4_session(
-        session=args.session,
-        max_retries=args.max_retries,
-        retry_delay=args.retry_delay,
-    )
+    if not args.attach:
+        acquire_l4_session(
+            session=args.session,
+            max_retries=args.max_retries,
+            retry_delay=args.retry_delay,
+        )
     if args.acquire_only:
         return
 
