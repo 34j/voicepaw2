@@ -5,9 +5,10 @@ Migrated from raw `colab` CLI to `colab-playground ctl` so all runtimes, burn ra
 cost guards, auto-stop timers, and live `ctl exec` outputs appear directly inside
 the Colab Playground desktop app.
 
-Supports running multiple accelerators simultaneously (default: **A100** + **G4**):
-- Worker 1 (`voicepaw2-a100`, `--hardware A100`): trains `harmonic_instrument,dual_formant`
+Supports running multiple accelerators simultaneously (default: **A100** + **G4** + **L4**):
+- Worker 1 (`voicepaw2-a100`, `--hardware A100`): trains `harmonic_instrument`
 - Worker 2 (`voicepaw2-g4`, `--hardware G4`): trains `flow_instrument`
+- Worker 3 (`voicepaw2-l4`, `--hardware L4`): trains `dual_formant`
 
 Each worker independently:
 1. Provisions its target hardware via `colab-playground ctl start --hardware <HW> --yes`.
@@ -116,20 +117,103 @@ def _ctl(cp_bin: str, *args: str, timeout: float = 90.0) -> dict[str, Any]:
     }
 
 
-def _extract_op_id(resp: dict[str, Any]) -> str | None:
+_HELPER_EXEC_LOCK = threading.Lock()
+
+
+def _extract_op(resp: dict[str, Any]) -> dict[str, Any]:
     data = resp.get("data")
-    if not isinstance(data, dict):
-        return None
-    op = data.get("operation")
-    if isinstance(op, dict) and op.get("id"):
+    if isinstance(data, dict):
+        op = data.get("operation")
+        if isinstance(op, dict):
+            return op
+    return {}
+
+
+def _extract_op_id(resp: dict[str, Any]) -> str | None:
+    op = _extract_op(resp)
+    if op.get("id"):
         return str(op["id"])
-    if data.get("id"):
+    data = resp.get("data")
+    if isinstance(data, dict) and data.get("id"):
         return str(data["id"])
     return None
 
 
+def _op_state(resp: dict[str, Any]) -> str:
+    return str(_extract_op(resp).get("state") or "unknown")
+
+
+def _op_output(resp: dict[str, Any]) -> str:
+    return str(_extract_op(resp).get("output") or "")
+
+
 def _wait_operation(cp_bin: str, op_id: str, wait_secs: int = 300) -> dict[str, Any]:
     return _ctl(cp_bin, "operation", op_id, "--wait", str(wait_secs), timeout=wait_secs + 45.0)
+
+
+def _run_helper_exec(
+    cp_bin: str,
+    session_name: str,
+    bash_code: str,
+    wait_secs: int = 180,
+) -> tuple[str, str]:
+    """Run a short helper `ctl exec --bash` serialized under `_HELPER_EXEC_LOCK`.
+
+    Colab Playground caps concurrent `ctl exec` operations at 4 (`RUNNING_CODE_LIMIT = 4`).
+    Serializing short helper calls (GPU probe, checkpoint unpack, artifact pack) guarantees
+    3 simultaneous training workers + 1 helper never hit the 4-op cap.
+    """
+    with _HELPER_EXEC_LOCK:
+        resp = _ctl(
+            cp_bin,
+            "exec",
+            session_name,
+            "--bash",
+            "--code",
+            bash_code,
+            "--yes",
+            timeout=90.0,
+        )
+        op_id = _extract_op_id(resp)
+        if not op_id:
+            return "failed", json.dumps(resp.get("error") or resp)
+        done = _wait_operation(cp_bin, op_id, wait_secs=wait_secs)
+        return _op_state(done), _op_output(done)
+
+
+def _probe_remote_gpu(cp_bin: str, session_name: str) -> tuple[str, int | None]:
+    """Query actual GPU name & VRAM via `nvidia-smi` when `ctl sessions` reports `gpu=null`."""
+    state, out = _run_helper_exec(
+        cp_bin,
+        session_name,
+        "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1",
+        wait_secs=60,
+    )
+    if state != "succeeded":
+        return "UNKNOWN", None
+    for line in out.splitlines():
+        if "," in line:
+            name_part, mem_part = line.split(",", 1)
+            name = name_part.strip()
+            try:
+                mem = int(float(mem_part.strip()))
+            except ValueError:
+                mem = None
+            if name:
+                return name, mem
+    return "UNKNOWN", None
+
+
+def _is_wrong_gpu(hardware: str, gpu_name: str) -> bool:
+    hw_upper = hardware.upper()
+    gpu_upper = gpu_name.upper()
+    return (
+        "T4" in gpu_upper
+        or "CPU" in gpu_upper
+        or gpu_upper in {"", "NONE", "UNKNOWN"}
+        or (hw_upper == "A100" and "A100" not in gpu_upper)
+        or (hw_upper == "L4" and "L4" not in gpu_upper)
+    )
 
 
 def _find_runtime(cp_bin: str, session_name: str) -> dict[str, Any] | None:
@@ -214,15 +298,9 @@ def _restore_arch_checkpoints(
         f"tar -xf /content/{bundle.name} -C /content/runs/voicepaw2 && "
         f"rm -f /content/{bundle.name} && echo RESTORED_OK"
     )
-    resp = _ctl(cp_bin, "exec", session_name, "--bash", "--code", unpack_cmd, "--yes", timeout=90.0)
-    op_id = _extract_op_id(resp)
-    if not op_id:
-        _log(worker, f"Unpack exec failed to start: {resp}")
-        return False
-    done = _wait_operation(cp_bin, op_id, wait_secs=180)
-    out = str((done.get("data") or {}).get("output", ""))
-    ok = "RESTORED_OK" in out
-    _log(worker, f"Remote checkpoint restore: {'OK' if ok else 'FAILED'}")
+    state, out = _run_helper_exec(cp_bin, session_name, unpack_cmd, wait_secs=180)
+    ok = state == "succeeded" and "RESTORED_OK" in out
+    _log(worker, f"Remote checkpoint restore: {'OK' if ok else f'FAILED (state={state})'}")
     return ok
 
 
@@ -239,20 +317,15 @@ def _retrieve_arch_artifacts(
     arch_args = " ".join(archs)
     pack_script = (
         f"cd /content/runs/voicepaw2 2>/dev/null || exit 0; "
-        f"EXISTING=''; for d in {arch_args}; do [ -d \"$d\" ] && EXISTING=\"$EXISTING $d\"; done; "
-        f"if [ -n \"$EXISTING\" ]; then "
+        f'EXISTING=\'\'; for d in {arch_args}; do [ -d "$d" ] && EXISTING="$EXISTING $d"; done; '
+        f'if [ -n "$EXISTING" ]; then '
         f"tar --exclude='*.tmp' -czf {remote_tar} $EXISTING && "
         f"echo PACKED_BYTES::$(stat -c%s {remote_tar}); "
         f"else echo PACKED_BYTES::0; fi"
     )
-    resp = _ctl(
-        cp_bin, "exec", session_name, "--bash", "--code", pack_script, "--yes", timeout=90.0
-    )
-    op_id = _extract_op_id(resp)
-    if not op_id:
+    state, out = _run_helper_exec(cp_bin, session_name, pack_script, wait_secs=240)
+    if state != "succeeded":
         return False
-    done = _wait_operation(cp_bin, op_id, wait_secs=240)
-    out = str((done.get("data") or {}).get("output", ""))
     packed = 0
     for line in out.splitlines():
         if line.startswith("PACKED_BYTES::"):
@@ -274,6 +347,111 @@ def _retrieve_arch_artifacts(
     return True
 
 
+def _wait_start_operation(
+    cp_bin: str,
+    op_id: str,
+    worker: str,
+) -> tuple[str, dict[str, Any]]:
+    """Wait for a `ctl start` operation until it leaves `running` state."""
+    state = "running"
+    op_obj: dict[str, Any] = {}
+    while state == "running":
+        op_res = _wait_operation(cp_bin, op_id, wait_secs=180)
+        op_obj = _extract_op(op_res)
+        state = str(op_obj.get("state") or "unknown")
+        if state == "running":
+            progress = op_obj.get("progress") or []
+            last_ev = progress[-1] if progress else {}
+            _log(worker, f"Start op {op_id} still running: {json.dumps(last_ev)[:180]}")
+    return state, op_obj
+
+
+def _acquire_runtime(
+    *,
+    cp_bin: str,
+    hardware: str,
+    session_name: str,
+    worker: str,
+    max_retries: int,
+    retry_delay: float,
+) -> bool:
+    """Adopt an existing matching runtime or provision a new one via `ctl start`."""
+    attempt = 0
+    while max_retries <= 0 or attempt < max_retries:
+        attempt += 1
+        label = f"{attempt}/∞" if max_retries <= 0 else f"{attempt}/{max_retries}"
+
+        rt = _find_runtime(cp_bin, session_name)
+        if rt is not None:
+            _log(worker, f"Found existing runtime '{session_name}'; verifying GPU to adopt...")
+        else:
+            _log(
+                worker,
+                f"Start attempt {label}: ctl start --hardware {hardware} --name {session_name}",
+            )
+            start_resp = _ctl(
+                cp_bin,
+                "start",
+                "--hardware",
+                hardware,
+                "--name",
+                session_name,
+                "--yes",
+                timeout=90.0,
+            )
+            if not start_resp.get("ok"):
+                err = start_resp.get("error") or {}
+                _log(worker, f"ctl start refused ({err.get('code')}): {err.get('message')}")
+                wait = min(120.0, retry_delay * (1.0 + 0.15 * min(attempt, 10)))
+                time.sleep(wait)
+                continue
+
+            op_id = _extract_op_id(start_resp)
+            if op_id:
+                state, op_obj = _wait_start_operation(cp_bin, op_id, worker)
+                if state != "succeeded":
+                    _log(
+                        worker,
+                        f"Start operation {op_id} ended with state={state}: "
+                        f"{json.dumps(op_obj.get('error') or op_obj.get('outcome') or {})[:240]}",
+                    )
+                    _stop_runtime(cp_bin, session_name, worker)
+                    wait = min(120.0, retry_delay * (1.0 + 0.15 * min(attempt, 10)))
+                    time.sleep(wait)
+                    continue
+            rt = _find_runtime(cp_bin, session_name)
+
+        gpu_name = str((rt or {}).get("gpu") or "")
+        vram = (rt or {}).get("vram_mib")
+        if rt is not None and (not gpu_name or gpu_name == "None"):
+            probed_gpu, probed_vram = _probe_remote_gpu(cp_bin, session_name)
+            if probed_gpu != "UNKNOWN":
+                gpu_name = probed_gpu
+                vram = probed_vram
+            else:
+                gpu_name = str(rt.get("hardware") or rt.get("accelerator") or "UNKNOWN")
+
+        _log(
+            worker,
+            f"Allocated runtime: gpu={gpu_name} vram_mib={vram} region={(rt or {}).get('region')}",
+        )
+
+        if rt is None or _is_wrong_gpu(hardware, gpu_name):
+            _log(
+                worker,
+                f"Silent downgrade or missing runtime (got '{gpu_name}' instead of {hardware})! "
+                "Stopping immediately and retrying...",
+            )
+            _stop_runtime(cp_bin, session_name, worker)
+            wait = min(120.0, retry_delay * (1.0 + 0.15 * min(attempt, 10)))
+            time.sleep(wait)
+            continue
+
+        return True
+
+    return False
+
+
 def _run_worker(
     *,
     cp_bin: str,
@@ -293,82 +471,24 @@ def _run_worker(
             a for a in archs if not _arch_is_done_locally(local_out_dir, a, args.steps_per_arch)
         ]
         if not remaining:
-            _log(worker, f"All assigned architectures {archs} reached {args.steps_per_arch} steps! Done.")
+            _log(
+                worker,
+                f"All assigned architectures {archs} reached {args.steps_per_arch} steps! Done.",
+            )
             return
 
         cycle += 1
         _log(worker, f"=== Cycle #{cycle} | target={hardware} | remaining={remaining} ===")
 
-        # 1) Provision hardware via colab-playground ctl (retry forever on 503/capacity/T4)
-        attempt = 0
-        acquired = False
-        while args.max_retries <= 0 or attempt < args.max_retries:
-            attempt += 1
-            label = f"{attempt}/∞" if args.max_retries <= 0 else f"{attempt}/{args.max_retries}"
-            _log(worker, f"Start attempt {label}: ctl start --hardware {hardware} --name {session_name}")
-            start_resp = _ctl(
-                cp_bin,
-                "start",
-                "--hardware",
-                hardware,
-                "--name",
-                session_name,
-                "--yes",
-                timeout=90.0,
-            )
-            if not start_resp.get("ok"):
-                err = start_resp.get("error") or {}
-                _log(worker, f"ctl start refused ({err.get('code')}): {err.get('message')}")
-                wait = min(120.0, args.retry_delay * (1.0 + 0.15 * min(attempt, 10)))
-                time.sleep(wait)
-                continue
-
-            op_id = _extract_op_id(start_resp)
-            if op_id:
-                op_res = _wait_operation(cp_bin, op_id, wait_secs=420)
-                op_data = op_res.get("data") or {}
-                status = op_data.get("status")
-                if status != "succeeded":
-                    _log(
-                        worker,
-                        f"Start operation {op_id} ended with status={status}: "
-                        f"{json.dumps(op_data.get('error') or op_data.get('outcome') or {})[:240]}",
-                    )
-                    _stop_runtime(cp_bin, session_name, worker)
-                    wait = min(120.0, args.retry_delay * (1.0 + 0.15 * min(attempt, 10)))
-                    time.sleep(wait)
-                    continue
-
-            # Verify actual GPU via `ctl sessions` (kill immediately if silent T4 downgrade!)
-            rt = _find_runtime(cp_bin, session_name)
-            gpu_name = str((rt or {}).get("gpu") or (rt or {}).get("hardware") or "UNKNOWN")
-            vram = (rt or {}).get("vram_mib")
-            _log(worker, f"Allocated runtime: gpu={gpu_name} vram_mib={vram} region={(rt or {}).get('region')}")
-
-            hw_upper = hardware.upper()
-            gpu_upper = gpu_name.upper()
-            # G4 on Colab is an RTX PRO 6000 / Blackwell or G4-labeled GPU; reject T4/CPU/unknown
-            is_wrong_gpu = (
-                "T4" in gpu_upper
-                or "CPU" in gpu_upper
-                or (hw_upper == "A100" and "A100" not in gpu_upper)
-                or (hw_upper == "L4" and "L4" not in gpu_upper)
-            )
-            if rt is None or is_wrong_gpu:
-                _log(
-                    worker,
-                    f"Silent downgrade or missing runtime (got '{gpu_name}' instead of {hardware})! "
-                    "Stopping immediately and retrying...",
-                )
-                _stop_runtime(cp_bin, session_name, worker)
-                wait = min(120.0, args.retry_delay * (1.0 + 0.15 * min(attempt, 10)))
-                time.sleep(wait)
-                continue
-
-            acquired = True
-            break
-
-        if not acquired:
+        # 1) Adopt an already-running matching runtime, or provision via `ctl start`
+        if not _acquire_runtime(
+            cp_bin=cp_bin,
+            hardware=hardware,
+            session_name=session_name,
+            worker=worker,
+            max_retries=args.max_retries,
+            retry_delay=args.retry_delay,
+        ):
             _log(worker, f"Exhausted max_retries={args.max_retries} acquiring {hardware}.")
             return
 
@@ -376,25 +496,24 @@ def _run_worker(
         _restore_arch_checkpoints(session_name, local_out_dir, remaining, worker, cp_bin)
 
         # 3) Build bash training script and run via `colab-playground ctl exec --bash --yes`
-        train_lines = []
-        for arch in remaining:
-            train_lines.append(
-                f"echo '[remote:{worker}] === Training {arch} ==='\n"
-                f"voicepaw2 train --data-dir /content/data/genshin_ja "
-                f"--output-dir /content/runs/voicepaw2 "
-                f"--arch {arch} "
-                f"--max-steps {args.steps_per_arch} "
-                f"--gan-start-step {args.gan_start_step} "
-                f"--batch-size {args.batch_size} "
-                f"{'--auto-batch-size' if args.auto_batch_size else '--no-auto-batch-size'} "
-                f"--max-batch-size {args.max_batch_size} "
-                f"--save-every {args.save_every} "
-                f"--val-every {args.val_every} "
-                f"--mixed-precision bf16 "
-                f"--logger {args.logger} "
-                f"--resume "
-                f"{'--use-ssl' if args.use_ssl else '--no-use-ssl'}"
-            )
+        train_lines = [
+            f"echo '[remote:{worker}] === Training {arch} ==='\n"
+            f"voicepaw2 train --data-dir /content/data/genshin_ja "
+            f"--output-dir /content/runs/voicepaw2 "
+            f"--arch {arch} "
+            f"--max-steps {args.steps_per_arch} "
+            f"--gan-start-step {args.gan_start_step} "
+            f"--batch-size {args.batch_size} "
+            f"{'--auto-batch-size' if args.auto_batch_size else '--no-auto-batch-size'} "
+            f"--max-batch-size {args.max_batch_size} "
+            f"--save-every {args.save_every} "
+            f"--val-every {args.val_every} "
+            f"--mixed-precision bf16 "
+            f"--logger {args.logger} "
+            f"--resume "
+            f"{'--use-ssl' if args.use_ssl else '--no-use-ssl'}"
+            for arch in remaining
+        ]
         train_block = "\n".join(train_lines)
         ssl_extra = "transformers" if args.use_ssl else ""
         mlflow_extra = "mlflow" if args.logger in {"mlflow", "both"} else ""
@@ -403,8 +522,8 @@ def _run_worker(
         remote_bash = f"""#!/usr/bin/env bash
 set -euo pipefail
 export PYTHONUNBUFFERED=1
-if [ -n "{hf_token or ''}" ]; then
-  export HF_TOKEN="{hf_token or ''}"
+if [ -n "{hf_token or ""}" ]; then
+  export HF_TOKEN="{hf_token or ""}"
 fi
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 pip install -q --upgrade pip uv
@@ -435,12 +554,14 @@ echo "WORKER_DONE::{session_name}"
         while True:
             tick += 1
             op_res = _wait_operation(cp_bin, exec_op_id, wait_secs=int(args.poll_interval))
-            op_data = op_res.get("data") or {}
-            status = str(op_data.get("status") or "unknown")
-            output_tail = "\n".join(str(op_data.get("output") or "").splitlines()[-12:])
+            op_obj = _extract_op(op_res)
+            status = str(op_obj.get("state") or "unknown")
+            full_output = str(op_obj.get("output") or "")
+            output_tail = "\n".join(full_output.splitlines()[-12:])
 
             rt = _find_runtime(cp_bin, session_name)
-            gpu_desc = f"{rt.get('gpu')} ({rt.get('vram_mib')} MiB)" if rt else "GONE"
+            rt_gpu = (rt.get("gpu") or rt.get("hardware") or rt.get("accelerator")) if rt else None
+            gpu_desc = f"{rt_gpu} ({rt.get('vram_mib')} MiB)" if rt else "GONE"
             _log(worker, f"Tick #{tick} | exec={status} | runtime={gpu_desc}")
             if output_tail:
                 print(f"--- [{worker}] remote output ---\n{output_tail}", flush=True)
@@ -455,13 +576,15 @@ echo "WORKER_DONE::{session_name}"
             if rt is not None and (tick % args.retrieve_every == 0 or status != "running"):
                 _retrieve_arch_artifacts(session_name, local_out_dir, remaining, worker, cp_bin)
 
-            if status == "succeeded" and f"WORKER_DONE::{session_name}" in str(
-                op_data.get("output") or ""
-            ):
+            if status == "succeeded" and f"WORKER_DONE::{session_name}" in full_output:
                 worker_succeeded = True
                 break
             if status in {"failed", "cancelled", "succeeded"} or rt is None:
-                _log(worker, f"Exec ended (status={status}, runtime_present={rt is not None}).")
+                _log(
+                    worker,
+                    f"Exec ended (state={status}, exit_code={op_obj.get('exit_code')}, "
+                    f"runtime_present={rt is not None}).",
+                )
                 break
 
         # Stop runtime cleanly (either finished or broken)
@@ -471,15 +594,18 @@ echo "WORKER_DONE::{session_name}"
             return
 
         cooldown = min(90.0, args.retry_delay * (1.0 + 0.1 * min(cycle, 10)))
-        _log(worker, f"Restarting worker {worker} in {cooldown:.1f}s (resuming from saved checkpoints)...")
+        _log(
+            worker,
+            f"Restarting worker {worker} in {cooldown:.1f}s (resuming from saved checkpoints)...",
+        )
         time.sleep(cooldown)
 
 
 def _parse_workers(spec: str) -> list[tuple[str, str, list[str]]]:
     """Parse `--workers` spec like `A100:voicepaw2-a100:harmonic_instrument,dual_formant;G4:voicepaw2-g4:flow_instrument`."""
     workers: list[tuple[str, str, list[str]]] = []
-    for entry in spec.split(";"):
-        entry = entry.strip()
+    for raw_entry in spec.split(";"):
+        entry = raw_entry.strip()
         if not entry:
             continue
         parts = entry.split(":")
@@ -495,14 +621,15 @@ def _parse_workers(spec: str) -> list[tuple[str, str, list[str]]]:
 def main() -> None:
     """CLI entrypoint for simultaneous multi-GPU Colab Playground training."""
     parser = argparse.ArgumentParser(
-        description="Run voicepaw2 training across simultaneous Colab Playground GPUs (A100 + G4)."
+        description="Run voicepaw2 training across simultaneous Colab Playground GPUs (A100 + G4 + L4)."
     )
     parser.add_argument("--cp-bin", default=None, help="Path to colab-playground binary")
     parser.add_argument(
         "--workers",
         default=(
-            "A100:voicepaw2-a100:harmonic_instrument,dual_formant;"
-            "G4:voicepaw2-g4:flow_instrument"
+            "A100:voicepaw2-a100:harmonic_instrument;"
+            "G4:voicepaw2-g4:flow_instrument;"
+            "L4:voicepaw2-l4:dual_formant"
         ),
         help="Semicolon-separated HW:SESSION:ARCH1,ARCH2 worker specs.",
     )
