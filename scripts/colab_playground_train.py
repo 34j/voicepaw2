@@ -492,10 +492,16 @@ def _run_worker(
             _log(worker, f"Exhausted max_retries={args.max_retries} acquiring {hardware}.")
             return
 
-        # 2) Restore local checkpoints for remaining architectures
-        _restore_arch_checkpoints(session_name, local_out_dir, remaining, worker, cp_bin)
+        # 2) Restore local checkpoints only if HF Hub sync is disabled
+        if not args.hf_repo:
+            _restore_arch_checkpoints(session_name, local_out_dir, remaining, worker, cp_bin)
 
         # 3) Build bash training script and run via `colab-playground ctl exec --bash --yes`
+        hf_flags = (
+            f"--hf-repo {args.hf_repo} {'--hf-private' if args.hf_private else '--no-hf-private'} "
+            if args.hf_repo
+            else ""
+        )
         train_lines = [
             f"echo '[remote:{worker}] === Training {arch} ==='\n"
             f"voicepaw2 train --data-dir /content/data/genshin_ja "
@@ -511,6 +517,7 @@ def _run_worker(
             f"--mixed-precision bf16 "
             f"--logger {args.logger} "
             f"--resume "
+            f"{hf_flags}"
             f"{'--use-ssl' if args.use_ssl else '--no-use-ssl'}"
             for arch in remaining
         ]
@@ -572,8 +579,12 @@ echo "WORKER_DONE::{session_name}"
                 if ext_resp.get("ok"):
                     _log(worker, f"Extended auto-stop for {session_name}!")
 
-            # Periodically sync checkpoints, TB logs, and validation samples to local disk
-            if rt is not None and (tick % args.retrieve_every == 0 or status != "running"):
+            # Periodically sync checkpoints locally only when HF Hub sync is disabled
+            if (
+                not args.hf_repo
+                and rt is not None
+                and (tick % args.retrieve_every == 0 or status != "running")
+            ):
                 _retrieve_arch_artifacts(session_name, local_out_dir, remaining, worker, cp_bin)
 
             if status == "succeeded" and f"WORKER_DONE::{session_name}" in full_output:
@@ -658,16 +669,29 @@ def main() -> None:
     parser.add_argument("--retry-delay", type=float, default=20.0)
     parser.add_argument("--poll-interval", type=float, default=120.0)
     parser.add_argument("--retrieve-every", type=int, default=3)
+    parser.add_argument(
+        "--hf-repo",
+        default="437aewuh/voicepaw2-checkpoints",
+        help="HF Hub model repo for autonomous remote checkpoint save/resume (PC-off safe).",
+    )
+    parser.add_argument(
+        "--hf-private",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--local-out-dir", default="/home/z/voicepaw2/colab_runs/voicepaw2")
     args = parser.parse_args()
 
     cp_bin = _discover_cp_bin(args.cp_bin)
     _log("main", f"Using colab-playground binary: {cp_bin}")
 
-    status = _ctl(cp_bin, "status")
-    if not status.get("ok"):
-        msg = f"colab-playground ctl status failed: {status}"
-        raise RuntimeError(msg)
+    while True:
+        status = _ctl(cp_bin, "status")
+        if status.get("ok"):
+            break
+        err = status.get("error") or {}
+        _log("main", f"Waiting for Colab Playground app ({err.get('code')}): {err.get('message')}")
+        time.sleep(30.0)
     _log("main", f"Connected to Colab Playground v{(status.get('data') or {}).get('version')}")
 
     hf_token: str | None = None

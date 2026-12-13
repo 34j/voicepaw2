@@ -29,6 +29,7 @@ from tqdm import tqdm
 
 from .data.dataset import VoiceDataset, build_dataloaders
 from .dsp import InstrumentFeatureExtractor, map_pitch_to_target, shift_yingram_semitones
+from .hf_sync import HFCheckpointSyncer, pull_arch_from_hf
 from .logging_utils import ExperimentLogger
 from .losses import (
     AnimeClarityMelLoss,
@@ -522,6 +523,17 @@ def train_model(cfg: TrainConfig) -> Path:
     best_mel = float("inf")
     last_ckpt = out_dir / "checkpoints" / "latest.safetensors"
 
+    hf_syncer: HFCheckpointSyncer | None = None
+    if cfg.hf_repo and accelerator.is_main_process:
+        hf_syncer = HFCheckpointSyncer(
+            repo_id=cfg.hf_repo,
+            arch=cfg.model.arch,
+            out_dir=out_dir,
+            private=cfg.hf_private,
+        )
+        if cfg.resume:
+            pull_arch_from_hf(repo_id=cfg.hf_repo, arch=cfg.model.arch, out_dir=out_dir)
+
     if cfg.resume:
         resumed_step, resumed_best, _was_done = _try_resume_training_state(
             out_dir=out_dir,
@@ -801,8 +813,15 @@ def train_model(cfg: TrainConfig) -> Path:
                 opt_g=opt_g,
                 opt_d=opt_d,
             )
+            if hf_syncer is not None:
+                if step >= cfg.max_steps:
+                    hf_syncer.flush(step)
+                else:
+                    hf_syncer.push_async(step)
 
     pbar.close()
+    if hf_syncer is not None and step > 0 and step < cfg.max_steps:
+        hf_syncer.flush(step)
     if exp_logger is not None:
         exp_logger.close()
     return last_ckpt
