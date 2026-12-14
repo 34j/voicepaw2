@@ -692,8 +692,11 @@ def main() -> None:
         if status.get("ok"):
             break
         err = status.get("error") or {}
+        if err.get("code") == "not_running":
+            _log("main", "Colab Playground not running; starting colab-playground.service...")
+            _run(["systemctl", "--user", "start", "colab-playground.service"], timeout=15.0)
         _log("main", f"Waiting for Colab Playground app ({err.get('code')}): {err.get('message')}")
-        time.sleep(30.0)
+        time.sleep(10.0)
     _log("main", f"Connected to Colab Playground v{(status.get('data') or {}).get('version')}")
 
     hf_token: str | None = None
