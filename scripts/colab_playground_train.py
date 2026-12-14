@@ -590,6 +590,10 @@ echo "WORKER_DONE::{session_name}"
         while True:
             tick += 1
             op_res = _wait_operation(cp_bin, exec_op_id, wait_secs=int(args.poll_interval))
+            if not op_res.get("ok") and (op_res.get("error") or {}).get("code") == "not_running":
+                _log(worker, "Colab Playground not running; waiting 30s without stopping VM...")
+                time.sleep(30.0)
+                continue
             op_obj = _extract_op(op_res)
             status = str(op_obj.get("state") or "unknown")
             full_output = str(op_obj.get("output") or "")

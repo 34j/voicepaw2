@@ -8,7 +8,6 @@ in pure PyTorch/NumPy without requiring `librosa` or custom CUDA kernel compilat
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import json
 import logging
 import sys
@@ -249,7 +248,6 @@ class BigVGANv2Vocoder(nn.Module):
                     "bigvgan.py",
                     "activations.py",
                     "env.py",
-                    "utils.py",
                     "config.json",
                     "bigvgan_generator.pt",
                     "alias_free_activation/torch/*.py",
@@ -261,25 +259,24 @@ class BigVGANv2Vocoder(nn.Module):
         if snap_str not in sys.path:
             sys.path.insert(0, snap_str)
             added = True
-        injected_utils = False
         prev_utils = sys.modules.get("utils")
         try:
-            if importlib.util.find_spec("matplotlib") is None:
-                stub = types.ModuleType("utils")
+            # Always inject a minimal `utils` stub so bigvgan.py never imports BigVGAN's
+            # unused plotting/dataset helpers (which pull in matplotlib + meldataset + librosa).
+            stub = types.ModuleType("utils")
 
-                def _init_weights(m: nn.Module, mean: float = 0.0, std: float = 0.01) -> None:
-                    if "Conv" in m.__class__.__name__:
-                        w = getattr(m, "weight", None)
-                        if isinstance(w, Tensor):
-                            w.data.normal_(mean, std)
+            def _init_weights(m: nn.Module, mean: float = 0.0, std: float = 0.01) -> None:
+                if "Conv" in m.__class__.__name__:
+                    w = getattr(m, "weight", None)
+                    if isinstance(w, Tensor):
+                        w.data.normal_(mean, std)
 
-                def _get_padding(kernel_size: int, dilation: int = 1) -> int:
-                    return int((kernel_size * dilation - dilation) / 2)
+            def _get_padding(kernel_size: int, dilation: int = 1) -> int:
+                return int((kernel_size * dilation - dilation) / 2)
 
-                stub.__dict__["init_weights"] = _init_weights
-                stub.__dict__["get_padding"] = _get_padding
-                sys.modules["utils"] = stub
-                injected_utils = True
+            stub.__dict__["init_weights"] = _init_weights
+            stub.__dict__["get_padding"] = _get_padding
+            sys.modules["utils"] = stub
 
             env_mod = importlib.import_module("env")
             bv_mod = importlib.import_module("bigvgan")
@@ -302,11 +299,10 @@ class BigVGANv2Vocoder(nn.Module):
             self._model = model
             logger.info("Loaded frozen BigVGAN-v2 vocoder from %s on %s", self.repo_id, device)
         finally:
-            if injected_utils:
-                if prev_utils is None:
-                    sys.modules.pop("utils", None)
-                else:
-                    sys.modules["utils"] = prev_utils
+            if prev_utils is None:
+                sys.modules.pop("utils", None)
+            else:
+                sys.modules["utils"] = prev_utils
             if added and snap_str in sys.path:
                 sys.path.remove(snap_str)
 
