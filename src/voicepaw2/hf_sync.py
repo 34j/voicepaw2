@@ -112,6 +112,7 @@ class HFCheckpointSyncer:
         private: bool = True,
         token: str | None = None,
     ) -> None:
+        """Initialize HF Hub background uploader for ``out_dir`` -> ``{repo_id}/{arch}``."""
         self.repo_id = repo_id
         self.arch = arch
         self.out_dir = out_dir
@@ -173,7 +174,8 @@ class HFCheckpointSyncer:
                 except (HfHubHTTPError, OSError) as exc:
                     delay = 5.0 * attempt
                     logger.warning(
-                        "HF Hub upload attempt %d/4 failed for '%s' step %d (%s); retrying in %.0fs",
+                        "HF Hub upload attempt %d/4 failed for '%s' step %d (%s); "
+                        "retrying in %.0fs",
                         attempt,
                         self.arch,
                         step,
@@ -183,7 +185,9 @@ class HFCheckpointSyncer:
                     time.sleep(delay)
                 else:
                     return
-            logger.error("Gave up syncing '%s' step %d to HF Hub after 4 attempts.", self.arch, step)
+            logger.error(
+                "Gave up syncing '%s' step %d to HF Hub after 4 attempts.", self.arch, step
+            )
 
     def push_async(self, step: int) -> None:
         """Launch a background upload if one is not already running."""
