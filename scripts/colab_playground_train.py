@@ -451,6 +451,74 @@ def _acquire_runtime(
     return False
 
 
+def _remote_has_live_voicepaw2(cp_bin: str, session_name: str) -> bool:
+    """Return True if a ``voicepaw2`` prepare/cache/train process is already running on the VM."""
+    state, out = _run_helper_exec(
+        cp_bin,
+        session_name,
+        "pgrep -af 'voicepaw2 (prepare|cache|train)' >/dev/null 2>&1 && echo VP2_LIVE || echo VP2_IDLE",
+        wait_secs=45,
+    )
+    return state == "succeeded" and "VP2_LIVE" in out
+
+
+def _monitor_existing_remote(
+    *,
+    cp_bin: str,
+    session_name: str,
+    worker: str,
+    poll_interval: float,
+) -> None:
+    """Supervise an already-running remote ``voicepaw2`` process without spawning a duplicate."""
+    tick = 0
+    missing_rt_streak = 0
+    idle_streak = 0
+    while True:
+        tick += 1
+        time.sleep(poll_interval)
+        rt = _find_runtime(cp_bin, session_name)
+        if rt is None:
+            missing_rt_streak += 1
+            _log(worker, f"Adopted tick #{tick} | runtime missing ({missing_rt_streak}/4)")
+            if missing_rt_streak >= 4:
+                return
+            continue
+        missing_rt_streak = 0
+
+        if tick % 5 == 0:
+            ext_resp = _ctl(cp_bin, "extend", session_name, "--yes", timeout=45.0)
+            if ext_resp.get("ok"):
+                _log(worker, f"Extended auto-stop for {session_name}!")
+
+        state, out = _run_helper_exec(
+            cp_bin,
+            session_name,
+            (
+                "if pgrep -af 'voicepaw2 (prepare|cache|train)' >/dev/null 2>&1; then "
+                "echo VP2_LIVE; "
+                "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader 2>/dev/null || true; "
+                "else echo VP2_IDLE; fi"
+            ),
+            wait_secs=45,
+        )
+        if state != "succeeded":
+            _log(worker, f"Adopted tick #{tick} | probe transient state={state}; continuing")
+            continue
+        if "VP2_LIVE" in out:
+            idle_streak = 0
+            gpu_line = " | ".join(
+                line.strip()
+                for line in out.splitlines()
+                if line.strip() and line.strip() != "VP2_LIVE"
+            )
+            _log(worker, f"Adopted tick #{tick} | live voicepaw2 process | {gpu_line}")
+        else:
+            idle_streak += 1
+            _log(worker, f"Adopted tick #{tick} | no live voicepaw2 process ({idle_streak}/2)")
+            if idle_streak >= 2:
+                return
+
+
 def _run_worker(
     *,
     cp_bin: str,
@@ -491,11 +559,26 @@ def _run_worker(
             _log(worker, f"Exhausted max_retries={args.max_retries} acquiring {hardware}.")
             return
 
-        # 2) Restore local checkpoints only if HF Hub sync is disabled
+        # 2) If we adopted a VM where `voicepaw2` is ALREADY running, monitor it (never duplicate!)
+        if _remote_has_live_voicepaw2(cp_bin, session_name):
+            _log(
+                worker,
+                f"Existing voicepaw2 process already running on '{session_name}'; "
+                "monitoring instead of spawning a duplicate!",
+            )
+            _monitor_existing_remote(
+                cp_bin=cp_bin,
+                session_name=session_name,
+                worker=worker,
+                poll_interval=args.poll_interval,
+            )
+            continue
+
+        # 3) Restore local checkpoints only if HF Hub sync is disabled
         if not args.hf_repo:
             _restore_arch_checkpoints(session_name, local_out_dir, remaining, worker, cp_bin)
 
-        # 3) Build bash training script and run via `colab-playground ctl exec --bash --yes`
+        # 4) Build bash training script with strict flock single-instance guard
         hf_flags = (
             f"--hf-repo {args.hf_repo} {'--hf-private' if args.hf_private else '--no-hf-private'} "
             if args.hf_repo
@@ -526,6 +609,11 @@ def _run_worker(
 
         remote_bash = f"""#!/usr/bin/env bash
 set -euo pipefail
+exec 9>/tmp/voicepaw2_worker.lock
+if ! flock -n 9; then
+  echo "ALREADY_RUNNING::{session_name}"
+  exit 0
+fi
 export PYTHONUNBUFFERED=1
 if [ -n "{hf_token or ""}" ]; then
   export HF_TOKEN="{hf_token or ""}"
@@ -555,8 +643,9 @@ echo "WORKER_DONE::{session_name}"
             time.sleep(args.retry_delay)
             continue
 
-        # 4) Monitor operation, auto-extend when due, and sync checkpoints periodically!
+        # 5) Monitor operation with transient-blip tolerance & auto-extend
         tick = 0
+        missing_rt_streak = 0
         worker_succeeded = False
         while True:
             tick += 1
@@ -567,12 +656,20 @@ echo "WORKER_DONE::{session_name}"
                 continue
             op_obj = _extract_op(op_res)
             status = str(op_obj.get("state") or "unknown")
+            exit_code = op_obj.get("exit_code")
             full_output = str(op_obj.get("output") or "")
             output_tail = "\n".join(full_output.splitlines()[-12:])
 
             rt = _find_runtime(cp_bin, session_name)
+            if rt is None:
+                missing_rt_streak += 1
+            else:
+                missing_rt_streak = 0
+
             rt_gpu = (rt.get("gpu") or rt.get("hardware") or rt.get("accelerator")) if rt else None
-            gpu_desc = f"{rt_gpu} ({rt.get('vram_mib')} MiB)" if rt else "GONE"
+            gpu_desc = (
+                f"{rt_gpu} ({rt.get('vram_mib')} MiB)" if rt else f"MISSING({missing_rt_streak}/4)"
+            )
             _log(worker, f"Tick #{tick} | exec={status} | runtime={gpu_desc}")
             if output_tail:
                 print(f"--- [{worker}] remote output ---\n{output_tail}", flush=True)
@@ -594,11 +691,39 @@ echo "WORKER_DONE::{session_name}"
             if status == "succeeded" and f"WORKER_DONE::{session_name}" in full_output:
                 worker_succeeded = True
                 break
-            if status in {"failed", "cancelled", "succeeded"} or rt is None:
+            if status == "succeeded" and f"ALREADY_RUNNING::{session_name}" in full_output:
+                _log(worker, "Lock held by existing voicepaw2 process; switching to monitor mode.")
+                _monitor_existing_remote(
+                    cp_bin=cp_bin,
+                    session_name=session_name,
+                    worker=worker,
+                    poll_interval=args.poll_interval,
+                )
+                break
+            if (
+                status == "failed"
+                and exit_code is None
+                and rt is not None
+                and _remote_has_live_voicepaw2(cp_bin, session_name)
+            ):
+                # Colab Playground lost poll connection, but the detached process is still alive!
                 _log(
                     worker,
-                    f"Exec ended (state={status}, exit_code={op_obj.get('exit_code')}, "
-                    f"runtime_present={rt is not None}).",
+                    "Exec poller dropped (exit_code=None), but remote voicepaw2 is still "
+                    "alive! Monitoring existing process instead of duplicating.",
+                )
+                _monitor_existing_remote(
+                    cp_bin=cp_bin,
+                    session_name=session_name,
+                    worker=worker,
+                    poll_interval=args.poll_interval,
+                )
+                break
+            if status in {"failed", "cancelled", "succeeded"} or missing_rt_streak >= 4:
+                _log(
+                    worker,
+                    f"Exec ended (state={status}, exit_code={exit_code}, "
+                    f"missing_rt_streak={missing_rt_streak}).",
                 )
                 break
 
