@@ -27,6 +27,7 @@ from voicepaw2.content import WAVLM_DIM
 from voicepaw2.vocoder import BIGVGAN_N_MELS, denormalize_mel, normalize_mel
 
 from .blocks import (
+    XIELUFFN,
     AdaLNZeroMod,
     ChunkedGatedDeltaNet,
     ConvNeXtV2SnakeBlock,
@@ -35,7 +36,6 @@ from .blocks import (
     RMSNorm,
     RWKV7TimeMix,
     SwiGLUFFN,
-    XIELUFFN,
 )
 
 V2ArchName = Literal["deltanet_meanflow", "rwkv7_resflow", "convnext_snake_cfm"]
@@ -305,6 +305,8 @@ class ResidualMeanFlowVC(nn.Module):
        to residual ``x_1 = mel_gt_norm - mel_base_norm.detach()`` in 1..4 steps with CFG!
     """
 
+    mel_weights: Tensor
+
     def __init__(
         self,
         arch: V2ArchName,
@@ -396,7 +398,7 @@ class ResidualMeanFlowVC(nn.Module):
         )
 
         # 1) Deterministic base mel loss (clarity-weighted L1 — fast convergence!)
-        mel_w = getattr(self, "mel_weights").to(device=device, dtype=torch.float32)
+        mel_w = self.mel_weights.to(device=device, dtype=torch.float32)
         base_l1 = (torch.abs(mel_base_norm.float() - mel_gt_norm) * mel_w).mean()
 
         # Target residual x_1 = clean mel - detached base mel
@@ -423,7 +425,9 @@ class ResidualMeanFlowVC(nn.Module):
             reg_cond=reg_cond[:n_flow],
             mel_base_norm=mel_base_norm[:n_flow],
         )
-        flow_l1 = (F.smooth_l1_loss(v_pred.float(), v_target, reduction="none", beta=0.5) * mel_w).mean()
+        flow_l1 = (
+            F.smooth_l1_loss(v_pred.float(), v_target, reduction="none", beta=0.5) * mel_w
+        ).mean()
 
         # --- Shortcut / MeanFlow self-consistency slice (enables 1-NFE & 4-NFE!) ---
         shortcut_l1 = flow_l1.new_zeros(())

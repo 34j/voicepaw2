@@ -52,16 +52,77 @@ def _resample_24k_to_16k(wav_24k: Tensor) -> Tensor:
             mode="linear",
             align_corners=False,
         ).squeeze(1)
-    out = np.stack(
-        [resample_poly(wav_24k[b].cpu().numpy(), up=2, down=3).astype(np.float32) for b in range(bsz)]
-    )
+    out = np.stack([
+        resample_poly(wav_24k[b].cpu().numpy(), up=2, down=3).astype(np.float32) for b in range(bsz)
+    ])
     return torch.from_numpy(out).to(wav_24k.device)
+
+
+def _build_dsp_extractor_93hz(device: torch.device) -> InstrumentFeatureExtractor:
+    audio_cfg = AudioConfig(
+        sample_rate=BIGVGAN_SR,
+        n_fft=BIGVGAN_N_FFT,
+        hop_length=BIGVGAN_HOP,
+        win_length=BIGVGAN_WIN,
+        n_mels=100,
+    )
+    return InstrumentFeatureExtractor(audio_cfg).to(device)
+
+
+def _parse_manifest_v2(
+    manifest: dict[str, Any],
+) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
+    """Normalize ``genshin.py`` manifest (``train``/``val`` + ``speaker_id``/``gender``)."""
+    speakers: dict[int, dict[str, Any]] = {}
+    for raw_s in manifest.get("speakers", []):
+        sid = int(raw_s.get("speaker_id", raw_s.get("id", 0)))
+        is_fem = (
+            raw_s["gender"] == "female"
+            if "gender" in raw_s
+            else bool(raw_s.get("is_female", False))
+        )
+        speakers[sid] = {
+            **raw_s,
+            "speaker_id": sid,
+            "is_female": is_fem,
+        }
+
+    items: list[dict[str, Any]] = []
+    if "items" in manifest:
+        for it in manifest["items"]:
+            sid = int(it["speaker_id"])
+            smeta = speakers.get(sid, {})
+            items.append({
+                **it,
+                "speaker_id": sid,
+                "is_female": bool(it.get("is_female", smeta.get("is_female", False))),
+                "split": str(it.get("split", "train")),
+                "f0_log_mean": float(
+                    it.get("f0_log_mean", smeta.get("f0_log_mean", math.log(220.0)))
+                ),
+                "f0_log_std": float(it.get("f0_log_std", smeta.get("f0_log_std", 0.22))),
+            })
+    else:
+        for split_name in ("train", "val"):
+            for it in manifest.get(split_name, []):
+                sid = int(it["speaker_id"])
+                smeta = speakers.get(sid, {})
+                items.append({
+                    **it,
+                    "speaker_id": sid,
+                    "is_female": bool(it.get("is_female", smeta.get("is_female", False))),
+                    "split": split_name,
+                    "f0_log_mean": float(smeta.get("f0_log_mean", math.log(220.0))),
+                    "f0_log_std": float(smeta.get("f0_log_std", 0.22)),
+                })
+    return speakers, items
 
 
 def extract_prosody_93hz(
     wav: Tensor,
     *,
     mel_extractor: BigVGANMelSpectrogram,
+    dsp_extractor: InstrumentFeatureExtractor | None = None,
 ) -> dict[str, Tensor]:
     """Extract clean frame-aligned 93.75 Hz ``(mel, f0, uv, rms, hnr, flux)`` on GPU/CPU."""
     with torch.amp.autocast("cuda", enabled=False):
@@ -70,14 +131,9 @@ def extract_prosody_93hz(
         n_frames = mel.shape[-1]
 
         # Extract F0, UV, HNR using hop=256 (93.75 Hz)
-        audio_cfg = AudioConfig(
-            sample_rate=BIGVGAN_SR,
-            n_fft=BIGVGAN_N_FFT,
-            hop_length=BIGVGAN_HOP,
-            win_length=BIGVGAN_WIN,
-            n_mels=100,
+        dsp_ext = (
+            dsp_extractor if dsp_extractor is not None else _build_dsp_extractor_93hz(y.device)
         )
-        dsp_ext = InstrumentFeatureExtractor(audio_cfg).to(y.device)
         _, f0, uv, hnr = dsp_ext.extract_yingram_and_f0(y)  # (B, 1, T')
         # Align lengths strictly to BigVGAN mel T
         f0 = F.interpolate(f0, size=n_frames, mode="nearest")
@@ -123,7 +179,7 @@ class WavLMContentExtractor(nn.Module):
         # Deterministic lightweight fallback projection for offline CPU unit tests
         self._test_proj = nn.Conv1d(100, WAVLM_DIM, kernel_size=3, padding=1, bias=False)
         for p in self._test_proj.parameters():
-            p.requires_grad_(False)
+            p.requires_grad = False
 
     def load(self, device: torch.device | str) -> None:
         """Load frozen WavLM weights onto ``device``."""
@@ -138,7 +194,7 @@ class WavLMContentExtractor(nn.Module):
         model = transformers.AutoModel.from_pretrained(self.model_name)
         model.eval()
         for p in model.parameters():
-            p.requires_grad_(False)
+            p.requires_grad = False
         model.to(device)
         self._model = model
         logger.info("Loaded frozen WavLM content encoder (%s) on %s", self.model_name, device)
@@ -161,7 +217,10 @@ class WavLMContentExtractor(nn.Module):
 
         if self._model is None:
             self.load(wav_24k.device)
-        assert self._model is not None
+        model = self._model
+        if model is None:
+            msg = "WavLM model failed to initialize."
+            raise RuntimeError(msg)
 
         wav_16k = _resample_24k_to_16k(wav_24k)
         # Per-utterance zero-mean unit-variance normalization (standard WavLM input)
@@ -170,7 +229,7 @@ class WavLMContentExtractor(nn.Module):
         wav_norm = (wav_16k - mean) / std
 
         with torch.amp.autocast("cuda", enabled=wav_24k.is_cuda, dtype=torch.bfloat16):
-            outputs = self._model(wav_norm, output_hidden_states=True)
+            outputs = model(wav_norm, output_hidden_states=True)
             h_states = outputs.hidden_states
             # Average mid-layer phonetic representations (layers 6 + 9)
             selected = [h_states[idx].float() for idx in WAVLM_LAYERS if idx < len(h_states)]
@@ -248,6 +307,7 @@ def prepare_feature_cache_v2(
         raise FileNotFoundError(msg)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    _speakers, items = _parse_manifest_v2(manifest)
     cache_dir = root / "cache_v2"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_meta_path = cache_dir / "cache_meta.json"
@@ -255,18 +315,18 @@ def prepare_feature_cache_v2(
 
     if cache_meta_path.exists() and banks_path.exists():
         meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
-        if meta.get("use_wavlm") == use_wavlm and meta.get("num_items") == len(
-            manifest.get("items", [])
-        ):
-            logger.info("Reusing existing v2 feature cache in %s (%d clips)", cache_dir, meta["num_items"])
+        if meta.get("use_wavlm") == use_wavlm and meta.get("num_items") == len(items):
+            logger.info(
+                "Reusing existing v2 feature cache in %s (%d clips)", cache_dir, meta["num_items"]
+            )
             return cache_dir
 
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     mel_ext = BigVGANMelSpectrogram().to(dev)
+    dsp_ext = _build_dsp_extractor_93hz(dev)
     wavlm = WavLMContentExtractor(wavlm_model, use_pretrained=use_wavlm).to(dev)
     wavlm.load(dev)
 
-    items: list[dict[str, Any]] = manifest["items"]
     bank_pools: dict[int, list[Tensor]] = {}
 
     for idx, item in enumerate(tqdm(items, desc="Caching v2 features (BigVGAN mel + WavLM)")):
@@ -294,7 +354,7 @@ def prepare_feature_cache_v2(
             audio = audio * (0.95 / peak)
 
         wav_t = torch.from_numpy(audio).unsqueeze(0).to(dev)
-        feats = extract_prosody_93hz(wav_t, mel_extractor=mel_ext)
+        feats = extract_prosody_93hz(wav_t, mel_extractor=mel_ext, dsp_extractor=dsp_ext)
         mel = feats["mel"]  # (1, 100, T)
         content = wavlm(wav_t, target_frames=mel.shape[-1], mel_fallback=mel)  # (1, 768, T)
 
@@ -370,19 +430,13 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
         self.segment_frames = segment_frames
 
         manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
-        self.speakers: dict[int, dict[str, Any]] = {
-            int(s["id"]): s for s in manifest["speakers"]
-        }
-        self.female_speaker_ids = [
-            int(s["id"]) for s in manifest["speakers"] if bool(s["is_female"])
-        ]
+        self.speakers, all_items = _parse_manifest_v2(manifest)
+        self.female_speaker_ids = [sid for sid, s in self.speakers.items() if bool(s["is_female"])]
         self.male_speaker_ids = [
-            int(s["id"]) for s in manifest["speakers"] if not bool(s["is_female"])
+            sid for sid, s in self.speakers.items() if not bool(s["is_female"])
         ]
-        self.indices: list[int] = [
-            i for i, it in enumerate(manifest["items"]) if it["split"] == split
-        ]
-        self.items: list[dict[str, Any]] = [manifest["items"][i] for i in self.indices]
+        self.indices: list[int] = [i for i, it in enumerate(all_items) if it["split"] == split]
+        self.items: list[dict[str, Any]] = [all_items[i] for i in self.indices]
         banks_path = self.cache_dir / "speaker_banks.pt"
         self.speaker_banks: dict[int, Tensor] = (
             torch.load(banks_path, map_location="cpu", weights_only=False)
@@ -391,6 +445,7 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
         )
 
     def __len__(self) -> int:
+        """Return number of cached items in this split."""
         return len(self.indices)
 
     def _crop_or_pad(self, x: Tensor, start: int, length: int) -> Tensor:
@@ -402,6 +457,7 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
         return F.pad(x, (0, length - t), mode="constant", value=0.0)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
+        """Load cached BigVGAN mel, WavLM content, prosody, and speaker metadata."""
         orig_idx = self.indices[index]
         payload = torch.load(
             self.cache_dir / f"{orig_idx:06d}.pt", map_location="cpu", weights_only=False
@@ -449,12 +505,8 @@ def build_v2_dataloaders(
     female_sample_weight: float = 0.78,
 ) -> tuple[DataLoader[dict[str, Any]], CachedMelFeatureDataset, CachedMelFeatureDataset]:
     """Create gender-balanced training DataLoader and validation dataset for v2."""
-    train_ds = CachedMelFeatureDataset(
-        data_dir, split="train", segment_frames=segment_frames
-    )
-    val_ds = CachedMelFeatureDataset(
-        data_dir, split="val", segment_frames=segment_frames
-    )
+    train_ds = CachedMelFeatureDataset(data_dir, split="train", segment_frames=segment_frames)
+    val_ds = CachedMelFeatureDataset(data_dir, split="val", segment_frames=segment_frames)
 
     n_fem = sum(1 for it in train_ds.items if it["is_female"])
     n_male = max(1, len(train_ds.items) - n_fem)
@@ -462,7 +514,9 @@ def build_v2_dataloaders(
     male_w = (1.0 - female_sample_weight) / n_male
     weights = [fem_w if it["is_female"] else male_w for it in train_ds.items]
 
-    sampler = WeightedRandomSampler(weights, num_samples=max(len(train_ds), batch_size), replacement=True)
+    sampler = WeightedRandomSampler(
+        weights, num_samples=max(len(train_ds), batch_size), replacement=True
+    )
     train_loader: DataLoader[dict[str, Any]] = DataLoader(
         train_ds,
         batch_size=batch_size,

@@ -4,6 +4,7 @@ References:
 - Muon (MomentUm Orthogonalized by Newton-Schulz, Keller Jordan 2024/2025)
 - Cautious Optimizers (masks momentum updates whose sign disagrees with current gradient)
 - Combined with AdamW for 1D biases, norms, embeddings, and I/O projections.
+
 """
 
 from __future__ import annotations
@@ -22,7 +23,9 @@ if TYPE_CHECKING:
 @torch.no_grad()
 def _newton_schulz_5(g: Tensor, eps: float = 1e-7) -> Tensor:
     """5-step quintic Newton-Schulz orthogonalization (Muon standard coefficients)."""
-    assert g.ndim == 2
+    if g.ndim != 2:
+        msg = f"Expected 2D tensor for Newton-Schulz, got shape {tuple(g.shape)}"
+        raise ValueError(msg)
     a, b, c = 3.4445, -4.7750, 2.0315
     x = g.bfloat16()
     transposed = x.shape[0] > x.shape[1]
@@ -120,7 +123,7 @@ class CautiousMuonAdamW(torch.optim.Optimizer):
                     else:
                         upd = u
 
-                    if wd != 0.0:
+                    if wd > 0.0:
                         p.mul_(1.0 - lr * wd)
                     p.add_(upd, alpha=-lr)
             else:
@@ -152,7 +155,7 @@ class CautiousMuonAdamW(torch.optim.Optimizer):
                         mask_scale = mask.mean().clamp_min(1e-3)
                         upd = upd * mask / mask_scale
 
-                    if wd != 0.0:
+                    if wd > 0.0:
                         p.mul_(1.0 - lr * wd)
                     p.add_(upd, alpha=-lr)
 
@@ -204,7 +207,11 @@ def build_v2_optimizer(
     if optimizer_name == "adamw":
         return torch.optim.AdamW(
             [
-                {"params": adam_decay_params + muon_params, "lr": adam_lr, "weight_decay": weight_decay},
+                {
+                    "params": adam_decay_params + muon_params,
+                    "lr": adam_lr,
+                    "weight_decay": weight_decay,
+                },
                 {"params": adam_nodecay_params, "lr": adam_lr, "weight_decay": 0.0},
             ],
             betas=(0.9, 0.95),
@@ -212,35 +219,29 @@ def build_v2_optimizer(
 
     groups: list[dict[str, Any]] = []
     if muon_params:
-        groups.append(
-            {
-                "params": muon_params,
-                "lr": muon_lr,
-                "base_lr": muon_lr,
-                "weight_decay": weight_decay,
-                "use_muon": True,
-            }
-        )
+        groups.append({
+            "params": muon_params,
+            "lr": muon_lr,
+            "base_lr": muon_lr,
+            "weight_decay": weight_decay,
+            "use_muon": True,
+        })
     if adam_decay_params:
-        groups.append(
-            {
-                "params": adam_decay_params,
-                "lr": adam_lr,
-                "base_lr": adam_lr,
-                "weight_decay": weight_decay,
-                "use_muon": False,
-            }
-        )
+        groups.append({
+            "params": adam_decay_params,
+            "lr": adam_lr,
+            "base_lr": adam_lr,
+            "weight_decay": weight_decay,
+            "use_muon": False,
+        })
     if adam_nodecay_params:
-        groups.append(
-            {
-                "params": adam_nodecay_params,
-                "lr": adam_lr,
-                "base_lr": adam_lr,
-                "weight_decay": 0.0,
-                "use_muon": False,
-            }
-        )
+        groups.append({
+            "params": adam_nodecay_params,
+            "lr": adam_lr,
+            "base_lr": adam_lr,
+            "weight_decay": 0.0,
+            "use_muon": False,
+        })
     return CautiousMuonAdamW(
         groups,
         muon_lr=muon_lr,
@@ -279,7 +280,7 @@ class ModelEMA[M: nn.Module]:
         self.decay = decay
         self.shadow: M = copy.deepcopy(model).eval()
         for p in self.shadow.parameters():
-            p.requires_grad_(False)
+            p.requires_grad = False
 
     @torch.no_grad()
     def update(self, model: nn.Module, step: int) -> None:

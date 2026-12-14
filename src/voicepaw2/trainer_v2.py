@@ -16,7 +16,7 @@ import math
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import soundfile as sf
@@ -27,7 +27,6 @@ from scipy.signal import resample_poly
 from torch import Tensor
 from tqdm import tqdm
 
-from .config import LoggerBackend
 from .content import (
     WAVLM_DEFAULT_MODEL,
     CachedMelFeatureDataset,
@@ -43,6 +42,9 @@ from .logging_utils import ExperimentLogger
 from .models_v2 import ResidualMeanFlowVC, V2ArchName, create_v2_model
 from .optim import ModelEMA, build_v2_optimizer, update_cosine_lr
 from .vocoder import BIGVGAN_SR, BigVGANMelSpectrogram, BigVGANv2Vocoder
+
+if TYPE_CHECKING:
+    from .config import LoggerBackend
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +166,13 @@ def _try_resume_v2(
         step = int(payload.get("step", 0))
         best_mel = float(payload.get("best_mel", float("inf")))
         done = bool(payload.get("done", False))
-        logger.info("Resumed v2 %s from step=%d (best_mel=%.4f, done=%s)", out_dir.name, step, best_mel, done)
+        logger.info(
+            "Resumed v2 %s from step=%d (best_mel=%.4f, done=%s)",
+            out_dir.name,
+            step,
+            best_mel,
+            done,
+        )
     except (OSError, RuntimeError, KeyError, ValueError) as exc:
         logger.warning("Failed resuming v2 checkpoint in %s (%s); starting fresh.", ckpt_dir, exc)
         return 0, float("inf"), False
@@ -237,7 +245,11 @@ def _probe_v2_batch_size(
             )
             if peak <= limit_bytes:
                 best_bs = cand
-                cand = cand * 2 if cand * 2 <= cfg.max_batch_size else (cand + 16 if cand < cfg.max_batch_size else cfg.max_batch_size + 1)
+                cand = (
+                    cand * 2
+                    if cand * 2 <= cfg.max_batch_size
+                    else (cand + 16 if cand < cfg.max_batch_size else cfg.max_batch_size + 1)
+                )
             else:
                 break
         except (torch.cuda.OutOfMemoryError, RuntimeError):
@@ -407,7 +419,13 @@ def train_v2_model(cfg: TrainV2Config) -> Path:
 
     # Read speaker count before probing batch size
     manifest = json.loads((Path(cfg.data_dir) / "manifest.json").read_text(encoding="utf-8"))
-    num_speakers = len(manifest["speakers"])
+    num_speakers = (
+        max(
+            (int(s.get("speaker_id", s.get("id", 0))) for s in manifest["speakers"]),
+            default=0,
+        )
+        + 1
+    )
 
     if cfg.auto_batch_size and accelerator.is_main_process:
         cfg.batch_size = _probe_v2_batch_size(cfg=cfg, num_speakers=num_speakers, device=device)
@@ -428,7 +446,9 @@ def train_v2_model(cfg: TrainV2Config) -> Path:
         num_heads=cfg.num_heads,
     )
     n_params = sum(p.numel() for p in model.parameters())
-    logger.info("Initialized %s (%.2fM params, optimizer=%s)", arch_tag, n_params / 1e6, cfg.optimizer)
+    logger.info(
+        "Initialized %s (%.2fM params, optimizer=%s)", arch_tag, n_params / 1e6, cfg.optimizer
+    )
 
     opt = build_v2_optimizer(
         model,
@@ -629,7 +649,11 @@ class VoiceConverterV2:
 
         self.model = create_v2_model(
             cfg_d["arch"],
-            num_speakers=len(self.speakers),
+            num_speakers=max(
+                (int(s.get("speaker_id", s.get("id", 0))) for s in self.speakers),
+                default=0,
+            )
+            + 1,
             model_dim=int(cfg_d.get("model_dim", 384)),
             num_layers=int(cfg_d.get("num_layers", 8)),
             num_heads=int(cfg_d.get("num_heads", 8)),
@@ -663,7 +687,7 @@ class VoiceConverterV2:
     ) -> Path:
         """Convert an audio file into ``target_speaker`` anime voice using 1..N MeanFlow steps."""
         tgt = self.speaker_by_name.get(target_speaker.lower(), self.speakers[0])
-        tgt_id = int(tgt["id"])
+        tgt_id = int(tgt.get("speaker_id", tgt.get("id", 0)))
 
         audio, sr = sf.read(input_wav, dtype="float32")
         if audio.ndim > 1:
@@ -684,7 +708,9 @@ class VoiceConverterV2:
         f0 = feats["f0"]
         uv = feats["uv"]
         if pitch_shift is not None:
-            mapped_f0 = torch.where(uv > 0.5, f0 * (2.0 ** (pitch_shift / 12.0)), torch.zeros_like(f0))
+            mapped_f0 = torch.where(
+                uv > 0.5, f0 * (2.0 ** (pitch_shift / 12.0)), torch.zeros_like(f0)
+            )
         else:
             voiced = f0[uv > 0.5]
             if voiced.numel() > 4:

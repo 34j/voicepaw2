@@ -55,7 +55,9 @@ class DyT(nn.Module):
 class XIELU(nn.Module):
     """xIELU (2025): Trainable piecewise activation combining quadratic positive & soft negative."""
 
-    def __init__(self, alpha_p_init: float = 0.8, alpha_n_init: float = 0.8, beta: float = 0.5) -> None:
+    def __init__(
+        self, alpha_p_init: float = 0.8, alpha_n_init: float = 0.8, beta: float = 0.5
+    ) -> None:
         """Initialize constrained positive/negative curvature parameters."""
         super().__init__()
         self.alpha_p = nn.Parameter(torch.tensor(alpha_p_init))
@@ -190,7 +192,7 @@ class LocalRoPEAttention(nn.Module):
 
 
 class ChunkedGatedDeltaNet(nn.Module):
-    """2025-2026 Gated DeltaNet sequence mixer (pure PyTorch, chunk-parallel + bidirectional option).
+    """2025-2026 Gated DeltaNet sequence mixer (pure PyTorch, chunk-parallel/bidirectional).
 
     Implements the error-correcting Gated Delta Rule:
         S_t = alpha_t * S_{t-1} * (I - beta_t * k_t k_t^T) + beta_t * v_t k_t^T

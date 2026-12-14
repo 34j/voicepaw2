@@ -276,8 +276,8 @@ class BigVGANv2Vocoder(nn.Module):
                 def _get_padding(kernel_size: int, dilation: int = 1) -> int:
                     return int((kernel_size * dilation - dilation) / 2)
 
-                setattr(stub, "init_weights", _init_weights)
-                setattr(stub, "get_padding", _get_padding)
+                stub.__dict__["init_weights"] = _init_weights
+                stub.__dict__["get_padding"] = _get_padding
                 sys.modules["utils"] = stub
                 injected_utils = True
 
@@ -291,15 +291,13 @@ class BigVGANv2Vocoder(nn.Module):
             ckpt_path = snap_dir / "bigvgan_generator.pt"
             state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             gen_state = (
-                state["generator"]
-                if isinstance(state, dict) and "generator" in state
-                else state
+                state["generator"] if isinstance(state, dict) and "generator" in state else state
             )
             model.load_state_dict(gen_state, strict=True)
             model.remove_weight_norm()
             model.eval()
             for p in model.parameters():
-                p.requires_grad_(False)
+                p.requires_grad = False
             model.to(device)
             self._model = model
             logger.info("Loaded frozen BigVGAN-v2 vocoder from %s on %s", self.repo_id, device)
@@ -320,9 +318,12 @@ class BigVGANv2Vocoder(nn.Module):
             return self._fallback(log_mel)
         if self._model is None:
             self.load(log_mel.device)
-        assert self._model is not None
+        model = self._model
+        if model is None:
+            msg = "BigVGAN-v2 model failed to initialize."
+            raise RuntimeError(msg)
         with torch.amp.autocast("cuda", enabled=False):
-            wav = self._model(log_mel.float())
+            wav = model(log_mel.float())
             if wav.ndim == 3:
                 wav = wav.squeeze(1)
             return wav.clamp(-1.0, 1.0)

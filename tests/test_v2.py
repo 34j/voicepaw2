@@ -31,32 +31,49 @@ if TYPE_CHECKING:
 def _write_synthetic_dataset(root: Path) -> Path:
     rng = np.random.default_rng(7)
     speakers = [
-        {"id": 0, "name": "Nahida", "is_female": True, "f0_log_mean": math.log(320.0), "f0_log_std": 0.2},
-        {"id": 1, "name": "Dainsleif", "is_female": False, "f0_log_mean": math.log(105.0), "f0_log_std": 0.2},
+        {
+            "speaker_id": 0,
+            "name": "Nahida",
+            "gender": "female",
+            "f0_log_mean": math.log(320.0),
+            "f0_log_std": 0.2,
+        },
+        {
+            "speaker_id": 1,
+            "name": "Dainsleif",
+            "gender": "male",
+            "f0_log_mean": math.log(105.0),
+            "f0_log_std": 0.2,
+        },
     ]
-    items = []
+    train_items = []
+    val_items = []
     t = np.arange(BIGVGAN_SR, dtype=np.float32) / BIGVGAN_SR
     for spk in speakers:
         spk_name = str(spk["name"])
+        is_fem = spk["gender"] == "female"
         spk_dir = root / "wavs" / spk_name
         spk_dir.mkdir(parents=True, exist_ok=True)
-        f0 = 320.0 if spk["is_female"] else 105.0
+        f0 = 320.0 if is_fem else 105.0
         for idx in range(3):
             wav = 0.25 * np.sin(2.0 * np.pi * f0 * t) + 0.08 * np.sin(4.0 * np.pi * f0 * t)
             wav += 0.01 * rng.standard_normal(len(t)).astype(np.float32)
             rel = f"wavs/{spk_name}/clip_{idx:03d}.wav"
             sf.write(root / rel, wav, BIGVGAN_SR)
-            items.append({
+            rec = {
                 "path": rel,
                 "speaker": spk_name,
-                "speaker_id": spk["id"],
-                "is_female": spk["is_female"],
-                "split": "val" if idx == 2 else "train",
-                "f0_log_mean": spk["f0_log_mean"],
-                "f0_log_std": spk["f0_log_std"],
-            })
+                "speaker_id": spk["speaker_id"],
+                "gender": spk["gender"],
+                "is_female": is_fem,
+            }
+            if idx == 2:
+                val_items.append(rec)
+            else:
+                train_items.append(rec)
     (root / "manifest.json").write_text(
-        json.dumps({"speakers": speakers, "items": items}, indent=2), encoding="utf-8"
+        json.dumps({"speakers": speakers, "train": train_items, "val": val_items}, indent=2),
+        encoding="utf-8",
     )
     return root
 
