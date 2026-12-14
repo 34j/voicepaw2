@@ -25,6 +25,7 @@ def create_model(
     model_dim: int = 384,
     num_layers: int = 8,
     num_heads: int = 8,
+    content_dim: int = 1024,
 ) -> ResidualMeanFlowVC:
     """Instantiate one of the Zero-GAN Residual MeanFlow architectures."""
     return ResidualMeanFlowVC(
@@ -33,6 +34,7 @@ def create_model(
         model_dim=model_dim,
         num_layers=num_layers,
         num_heads=num_heads,
+        content_dim=content_dim,
     )
 
 

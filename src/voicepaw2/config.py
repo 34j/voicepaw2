@@ -60,8 +60,9 @@ class TrainConfig:
     val_cfg_scale: float = 1.75
     val_index_rate: float = 0.45
     female_sample_weight: float = 0.78
-    use_wavlm: bool = True
-    wavlm_model: str = "microsoft/wavlm-base-plus"
+    use_pretrained_content: bool = True
+    content_model: str = "facebook/w2v-bert-2.0"
+    content_dim: int = 1024
     use_pretrained_vocoder: bool = True
     resume: bool = True
     hf_repo: str | None = None

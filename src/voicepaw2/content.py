@@ -1,14 +1,12 @@
-"""Frozen WavLM phonetic content extraction, prosody extraction, kNN target banks & disk cache.
+"""Permissive pretrained speech content extraction, prosody, kNN target banks & disk cache.
 
-Designed for fast-converging zero-GAN anime voice conversion:
-1. Pre-extracts once per clip (cached as ``cache/*.pt``):
-   - Exact BigVGAN-v2 100-band 24 kHz log-mel ``(100, T)``
-   - Frozen ``microsoft/wavlm-base-plus`` layers 6+9 average ``(768, T)``
-   - Clean expressive prosody at 93.75 Hz: ``f0``, ``uv``, ``rms``, ``hnr``, ``flux``
-2. Builds compact per-speaker anime WavLM feature banks (``speaker_banks.pt``, 2048 unit
-   vectors per speaker) for RVC/kNN-VC-style soft content retrieval at inference/validation,
-   mathematically blocking male vocal-tract acoustics while preserving Japanese phonemes,
-   whispers, breaths, and laughs.
+Default encoder: ``facebook/w2v-bert-2.0`` (**MIT**, 2024, 24-layer Conformer SSL trained on
+4.5M hours across 143 languages — SOTA speaker-disentangled expressive content for whispers,
+laughs, breaths, and Japanese speech).
+
+Also natively supports any Hugging Face ``transformers`` speech encoder via ``--content-model``,
+such as ``prj-beatrice/japanese-hubert-base-phoneme-ctc-v4`` (**Apache-2.0**, Oct 2025, 95M
+Japanese anime VC specialist) or ``hf-audio/omniasr-ctc-300m-v2`` (**Apache-2.0**, Nov 2026).
 """
 
 from __future__ import annotations
@@ -18,6 +16,7 @@ import json
 import logging
 import math
 import random
+import re
 from pathlib import Path
 from typing import Any
 
@@ -36,13 +35,22 @@ from .vocoder import BIGVGAN_HOP, BIGVGAN_N_FFT, BIGVGAN_SR, BIGVGAN_WIN, BigVGA
 
 logger = logging.getLogger(__name__)
 
-WAVLM_DEFAULT_MODEL = "microsoft/wavlm-base-plus"
-WAVLM_DIM = 768
-WAVLM_LAYERS = (6, 9)
+DEFAULT_CONTENT_MODEL = "facebook/w2v-bert-2.0"
+DEFAULT_CONTENT_DIM = 1024
+
+
+def content_cache_subdir(data_dir: str | Path, content_model: str, *, use_pretrained: bool) -> Path:
+    """Return deterministic cache subdirectory for a given content encoder."""
+    slug = (
+        re.sub(r"[^a-zA-Z0-9._-]+", "_", content_model).strip("_")
+        if use_pretrained
+        else "synthetic_fallback"
+    )
+    return Path(data_dir) / "cache" / slug
 
 
 def _resample_24k_to_16k(wav_24k: Tensor) -> Tensor:
-    """Fast GPU/CPU linear/polyphase resample from 24 kHz to 16 kHz for WavLM."""
+    """Fast GPU/CPU linear/polyphase resample from 24 kHz to 16 kHz."""
     bsz, n_samples = wav_24k.shape
     target_len = max(400, round(n_samples * 16_000 / BIGVGAN_SR))
     if wav_24k.is_cuda:
@@ -130,24 +138,20 @@ def extract_prosody_93hz(
         mel = mel_extractor(y)  # (B, 100, T)
         n_frames = mel.shape[-1]
 
-        # Extract F0, UV, HNR using hop=256 (93.75 Hz)
         dsp_ext = (
             dsp_extractor if dsp_extractor is not None else _build_dsp_extractor_93hz(y.device)
         )
         _, f0, uv, hnr = dsp_ext.extract_yingram_and_f0(y)  # (B, 1, T')
-        # Align lengths strictly to BigVGAN mel T
         f0 = F.interpolate(f0, size=n_frames, mode="nearest")
         uv = F.interpolate(uv, size=n_frames, mode="nearest")
         hnr = F.interpolate(hnr, size=n_frames, mode="linear", align_corners=False)
 
-        # Frame log-RMS loudness aligned to BigVGAN hop=256
         pad = (BIGVGAN_WIN - BIGVGAN_HOP) // 2
         y_pad = F.pad(y.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
         frames = y_pad.unfold(dimension=-1, size=BIGVGAN_WIN, step=BIGVGAN_HOP)[..., :n_frames, :]
         rms = torch.log(frames.pow(2).mean(dim=-1).sqrt().clamp_min(1e-5)).unsqueeze(1)
-        rms = (rms + 4.0) / 2.0  # roughly [-2, +2]
+        rms = (rms + 4.0) / 2.0
 
-        # Spectral onset flux from BigVGAN mel (positive energy increases = consonants/attacks)
         mel_diff = F.relu(mel[:, :, 1:] - mel[:, :, :-1]).mean(dim=1, keepdim=True)
         flux = F.pad(mel_diff, (1, 0), mode="constant", value=0.0)
         flux = flux / (flux.amax(dim=-1, keepdim=True).clamp_min(1e-3))
@@ -162,27 +166,35 @@ def extract_prosody_93hz(
         }
 
 
-class WavLMContentExtractor(nn.Module):
-    """Frozen ``microsoft/wavlm-base-plus`` layers 6+9 phonetic content extractor."""
+class SpeechContentExtractor(nn.Module):
+    """Unified permissive speech content encoder (default: MIT ``facebook/w2v-bert-2.0``).
+
+    Automatically supports:
+    - Filterbank SSL models like ``facebook/w2v-bert-2.0`` (MIT, 24-layer Conformer, 1024-d)
+    - Raw-waveform models like ``prj-beatrice/japanese-hubert-base-phoneme-ctc-v4``
+      (Apache-2.0, 12-layer Japanese phoneme HuBERT, 768-d) or ``hf-audio/omniasr-ctc-300m-v2``
+    """
 
     def __init__(
         self,
-        model_name: str = WAVLM_DEFAULT_MODEL,
+        model_name: str = DEFAULT_CONTENT_MODEL,
         *,
         use_pretrained: bool = True,
+        fallback_dim: int = DEFAULT_CONTENT_DIM,
     ) -> None:
-        """Initialize lazy WavLM wrapper (uses deterministic mel projection in test mode)."""
+        """Initialize lazy content encoder (uses deterministic mel projection in test mode)."""
         super().__init__()
         self.model_name = model_name
         self.use_pretrained = use_pretrained
+        self.feature_dim = fallback_dim
         self._model: nn.Module | None = None
-        # Deterministic lightweight fallback projection for offline CPU unit tests
-        self._test_proj = nn.Conv1d(100, WAVLM_DIM, kernel_size=3, padding=1, bias=False)
+        self._feat_ext: Any = None
+        self._test_proj = nn.Conv1d(100, fallback_dim, kernel_size=3, padding=1, bias=False)
         for p in self._test_proj.parameters():
             p.requires_grad = False
 
     def load(self, device: torch.device | str) -> None:
-        """Load frozen WavLM weights onto ``device``."""
+        """Load frozen pretrained speech encoder and feature extractor onto ``device``."""
         if not self.use_pretrained:
             self._test_proj.to(device)
             return
@@ -191,13 +203,29 @@ class WavLMContentExtractor(nn.Module):
             return
 
         transformers = importlib.import_module("transformers")
+        try:
+            self._feat_ext = transformers.AutoFeatureExtractor.from_pretrained(self.model_name)
+        except (OSError, ValueError):
+            self._feat_ext = None
+
         model = transformers.AutoModel.from_pretrained(self.model_name)
         model.eval()
         for p in model.parameters():
             p.requires_grad = False
         model.to(device)
         self._model = model
-        logger.info("Loaded frozen WavLM content encoder (%s) on %s", self.model_name, device)
+
+        cfg = getattr(model, "config", None)
+        hidden = getattr(cfg, "hidden_size", None) or getattr(cfg, "d_model", None)
+        if isinstance(hidden, int) and hidden > 0:
+            self.feature_dim = hidden
+
+        logger.info(
+            "Loaded frozen speech content encoder '%s' (dim=%d) on %s",
+            self.model_name,
+            self.feature_dim,
+            device,
+        )
 
     @torch.no_grad()
     def forward(
@@ -207,7 +235,7 @@ class WavLMContentExtractor(nn.Module):
         *,
         mel_fallback: Tensor | None = None,
     ) -> Tensor:
-        """Extract frame-aligned phonetic features ``(B, 768, target_frames)``."""
+        """Extract frame-aligned phonetic features ``(B, C, target_frames)``."""
         if not self.use_pretrained:
             self._test_proj.to(wav_24k.device)
             if mel_fallback is None:
@@ -219,23 +247,40 @@ class WavLMContentExtractor(nn.Module):
             self.load(wav_24k.device)
         model = self._model
         if model is None:
-            msg = "WavLM model failed to initialize."
+            msg = f"Content model '{self.model_name}' failed to initialize."
             raise RuntimeError(msg)
 
         wav_16k = _resample_24k_to_16k(wav_24k)
-        # Per-utterance zero-mean unit-variance normalization (standard WavLM input)
-        mean = wav_16k.mean(dim=-1, keepdim=True)
-        std = wav_16k.std(dim=-1, keepdim=True).clamp_min(1e-5)
-        wav_norm = (wav_16k - mean) / std
+        dev = wav_24k.device
 
-        with torch.amp.autocast("cuda", enabled=wav_24k.is_cuda, dtype=torch.bfloat16):
-            outputs = model(wav_norm, output_hidden_states=True)
+        if self._feat_ext is not None:
+            wav_list = [wav_16k[b].float().cpu().numpy() for b in range(wav_16k.shape[0])]
+            fe_out = self._feat_ext(
+                wav_list,
+                sampling_rate=16_000,
+                return_tensors="pt",
+                padding=True,
+            )
+            model_inputs = {k: v.to(dev) for k, v in fe_out.items() if isinstance(v, Tensor)}
+        else:
+            mean = wav_16k.mean(dim=-1, keepdim=True)
+            std = wav_16k.std(dim=-1, keepdim=True).clamp_min(1e-5)
+            model_inputs = {"input_values": (wav_16k - mean) / std}
+
+        with torch.amp.autocast("cuda", enabled=dev.type == "cuda", dtype=torch.bfloat16):
+            outputs = model(**model_inputs, output_hidden_states=True)
             h_states = outputs.hidden_states
-            # Average mid-layer phonetic representations (layers 6 + 9)
-            selected = [h_states[idx].float() for idx in WAVLM_LAYERS if idx < len(h_states)]
-            feat = torch.stack(selected, dim=0).mean(dim=0)  # (B, T_50, 768)
+            if h_states and len(h_states) >= 4:
+                n_layers = len(h_states) - 1
+                # Mid-upper phonetic+expressive layers: (12, 17) for 24L w2v-bert, (6, 9) for 12L
+                l1 = max(1, round(n_layers * 0.50))
+                l2 = max(l1 + 1, min(n_layers, round(n_layers * 0.72)))
+                feat = 0.5 * (h_states[l1].float() + h_states[l2].float())
+            else:
+                feat = outputs.last_hidden_state.float()
 
-        feat_ct = feat.transpose(1, 2)  # (B, 768, T_50)
+        self.feature_dim = int(feat.shape[-1])
+        feat_ct = feat.transpose(1, 2)  # (B, C, T_50)
         return F.interpolate(feat_ct, size=target_frames, mode="linear", align_corners=False)
 
 
@@ -247,26 +292,7 @@ def knn_replace_content(
     index_rate: float = 0.45,
     top_k: int = 8,
 ) -> Tensor:
-    """RVC/kNN-VC soft content retrieval against target anime speaker's WavLM bank.
-
-    Parameters
-    ----------
-    content : Tensor
-        Source WavLM features ``(B, C, T)``.
-    target_bank : Tensor
-        Target speaker unit-normalized WavLM bank ``(N, C)`` (typically N=2048).
-    index_rate : float
-        Blend weight in ``[0, 1]`` (0 = raw source content, 0.45 = strong anti-manliness
-        with 100% crisp articulation preserved).
-    top_k : int
-        Number of nearest target frames averaged per source frame.
-
-    Returns
-    -------
-    Tensor
-        Retrieved & blended content features ``(B, C, T)``.
-
-    """
+    """RVC/kNN-VC soft content retrieval against target anime speaker's feature bank."""
     if index_rate <= 0.0 or target_bank.numel() == 0:
         return content
     orig_dtype = content.dtype
@@ -277,14 +303,12 @@ def knn_replace_content(
     x_norm = F.normalize(x, dim=-1)
     x_mag = x.norm(dim=-1, keepdim=True).clamp_min(1e-5)
 
-    # Cosine similarity: (B, T, N)
     sim = torch.matmul(x_norm, bank_norm.transpose(0, 1))
     k = min(top_k, bank.shape[0])
-    top_vals, top_idx = torch.topk(sim, k=k, dim=-1)  # (B, T, k)
-    weights = F.softmax(top_vals * 10.0, dim=-1)  # sharp cosine weighting
-    gathered = bank[top_idx]  # (B, T, k, C)
-    retrieved = (gathered * weights.unsqueeze(-1)).sum(dim=-2)  # (B, T, C)
-    # Match local feature norm so dynamics/whispers aren't rescaled
+    top_vals, top_idx = torch.topk(sim, k=k, dim=-1)
+    weights = F.softmax(top_vals * 10.0, dim=-1)
+    gathered = bank[top_idx]
+    retrieved = (gathered * weights.unsqueeze(-1)).sum(dim=-2)
     retrieved = F.normalize(retrieved, dim=-1) * x_mag
 
     blended = (1.0 - index_rate) * x + index_rate * retrieved
@@ -294,12 +318,12 @@ def knn_replace_content(
 def prepare_feature_cache(
     data_dir: str | Path,
     *,
-    use_wavlm: bool = True,
-    wavlm_model: str = WAVLM_DEFAULT_MODEL,
+    use_pretrained: bool = True,
+    content_model: str = DEFAULT_CONTENT_MODEL,
     bank_size_per_speaker: int = 2048,
     device: str | None = None,
 ) -> Path:
-    """Pre-extract & cache BigVGAN-v2 mel + WavLM + 93.75 Hz prosody + target kNN banks."""
+    """Pre-extract & cache BigVGAN-v2 mel + content encoder + 93.75 Hz prosody + kNN banks."""
     root = Path(data_dir)
     manifest_path = root / "manifest.json"
     if not manifest_path.exists():
@@ -308,35 +332,43 @@ def prepare_feature_cache(
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     _speakers, items = _parse_manifest(manifest)
-    cache_dir = root / "cache"
+    cache_dir = content_cache_subdir(root, content_model, use_pretrained=use_pretrained)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_meta_path = cache_dir / "cache_meta.json"
     banks_path = cache_dir / "speaker_banks.pt"
 
     if cache_meta_path.exists() and banks_path.exists():
         meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
-        if meta.get("use_wavlm") == use_wavlm and meta.get("num_items") == len(items):
+        if (
+            meta.get("use_pretrained") == use_pretrained
+            and meta.get("content_model") == content_model
+            and meta.get("num_items") == len(items)
+        ):
             logger.info(
-                "Reusing existing feature cache in %s (%d clips)", cache_dir, meta["num_items"]
+                "Reusing existing feature cache in %s (%d clips, dim=%s)",
+                cache_dir,
+                meta["num_items"],
+                meta.get("content_dim"),
             )
             return cache_dir
 
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     mel_ext = BigVGANMelSpectrogram().to(dev)
     dsp_ext = _build_dsp_extractor_93hz(dev)
-    wavlm = WavLMContentExtractor(wavlm_model, use_pretrained=use_wavlm).to(dev)
-    wavlm.load(dev)
+    content_ext = SpeechContentExtractor(content_model, use_pretrained=use_pretrained).to(dev)
+    content_ext.load(dev)
 
     bank_pools: dict[int, list[Tensor]] = {}
+    desc = f"Caching features (BigVGAN mel + {content_model.rsplit('/', maxsplit=1)[-1]})"
 
-    for idx, item in enumerate(tqdm(items, desc="Caching features (BigVGAN mel + WavLM)")):
+    for idx, item in enumerate(tqdm(items, desc=desc)):
         out_pt = cache_dir / f"{idx:06d}.pt"
         spk_id = int(item["speaker_id"])
 
         if out_pt.exists():
             cached = torch.load(out_pt, map_location="cpu", weights_only=False)
             if item["split"] == "train" and len(bank_pools.get(spk_id, [])) < 120:
-                c_feat = cached["content"].float()  # (768, T)
+                c_feat = cached["content"].float()
                 step_stride = max(1, c_feat.shape[-1] // 24)
                 bank_pools.setdefault(spk_id, []).append(c_feat[:, ::step_stride].transpose(0, 1))
             continue
@@ -356,16 +388,16 @@ def prepare_feature_cache(
         wav_t = torch.from_numpy(audio).unsqueeze(0).to(dev)
         feats = extract_prosody_93hz(wav_t, mel_extractor=mel_ext, dsp_extractor=dsp_ext)
         mel = feats["mel"]  # (1, 100, T)
-        content = wavlm(wav_t, target_frames=mel.shape[-1], mel_fallback=mel)  # (1, 768, T)
+        content = content_ext(wav_t, target_frames=mel.shape[-1], mel_fallback=mel)  # (1, C, T)
 
         payload = {
-            "mel": mel[0].half().cpu(),  # (100, T)
-            "content": content[0].half().cpu(),  # (768, T)
-            "f0": feats["f0"][0].float().cpu(),  # (1, T)
-            "uv": feats["uv"][0].half().cpu(),  # (1, T)
-            "rms": feats["rms"][0].half().cpu(),  # (1, T)
-            "hnr": feats["hnr"][0].half().cpu(),  # (1, T)
-            "flux": feats["flux"][0].half().cpu(),  # (1, T)
+            "mel": mel[0].half().cpu(),
+            "content": content[0].half().cpu(),
+            "f0": feats["f0"][0].float().cpu(),
+            "uv": feats["uv"][0].half().cpu(),
+            "rms": feats["rms"][0].half().cpu(),
+            "hnr": feats["hnr"][0].half().cpu(),
+            "flux": feats["flux"][0].half().cpu(),
             "speaker_id": spk_id,
             "speaker": str(item["speaker"]),
             "is_female": int(item["is_female"]),
@@ -382,10 +414,9 @@ def prepare_feature_cache(
             step_stride = max(1, c_cpu.shape[-1] // 24)
             bank_pools.setdefault(spk_id, []).append(c_cpu[:, ::step_stride].transpose(0, 1))
 
-    # Build compact per-speaker target WavLM banks for kNN-VC soft content retrieval
     speaker_banks: dict[int, Tensor] = {}
     for spk_id, chunks in bank_pools.items():
-        all_vecs = torch.cat(chunks, dim=0)  # (M, 768)
+        all_vecs = torch.cat(chunks, dim=0)
         if all_vecs.shape[0] > bank_size_per_speaker:
             perm = torch.randperm(all_vecs.shape[0])[:bank_size_per_speaker]
             all_vecs = all_vecs[perm]
@@ -395,8 +426,9 @@ def prepare_feature_cache(
     cache_meta_path.write_text(
         json.dumps(
             {
-                "use_wavlm": use_wavlm,
-                "wavlm_model": wavlm_model,
+                "use_pretrained": use_pretrained,
+                "content_model": content_model,
+                "content_dim": int(content_ext.feature_dim),
                 "num_items": len(items),
                 "num_speaker_banks": len(speaker_banks),
             },
@@ -405,29 +437,41 @@ def prepare_feature_cache(
         encoding="utf-8",
     )
     logger.info(
-        "Built feature cache in %s (%d clips, %d speaker WavLM banks)",
+        "Built feature cache in %s (%d clips, dim=%d, %d speaker banks)",
         cache_dir,
         len(items),
+        content_ext.feature_dim,
         len(speaker_banks),
     )
     return cache_dir
 
 
 class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
-    """High-throughput dataset loading pre-extracted BigVGAN mel + WavLM + prosody tensors."""
+    """High-throughput dataset loading pre-extracted BigVGAN mel + content + prosody tensors."""
 
     def __init__(
         self,
         data_dir: str | Path,
         *,
+        content_model: str = DEFAULT_CONTENT_MODEL,
+        use_pretrained: bool = True,
         split: str = "train",
-        segment_frames: int = 192,  # ~2.05 s at 93.75 Hz (divisible by 32 for chunked DeltaNet!)
+        segment_frames: int = 192,
     ) -> None:
-        """Load manifest index pointing to ``cache/*.pt``."""
+        """Load manifest index pointing to ``cache/<model_slug>/*.pt``."""
         self.root = Path(data_dir)
-        self.cache_dir = self.root / "cache"
+        self.cache_dir = content_cache_subdir(
+            self.root, content_model, use_pretrained=use_pretrained
+        )
         self.split = split
         self.segment_frames = segment_frames
+
+        meta_path = self.cache_dir / "cache_meta.json"
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.content_dim = int(meta.get("content_dim", DEFAULT_CONTENT_DIM))
+        else:
+            self.content_dim = DEFAULT_CONTENT_DIM
 
         manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
         self.speakers, all_items = _parse_manifest(manifest)
@@ -457,25 +501,24 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
         return F.pad(x, (0, length - t), mode="constant", value=0.0)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        """Load cached BigVGAN mel, WavLM content, prosody, and speaker metadata."""
+        """Load cached BigVGAN mel, speech content, prosody, and speaker metadata."""
         orig_idx = self.indices[index]
         payload = torch.load(
             self.cache_dir / f"{orig_idx:06d}.pt", map_location="cpu", weights_only=False
         )
-        mel = payload["mel"].float()  # (100, T)
-        content = payload["content"].float()  # (768, T)
-        f0 = payload["f0"].float()  # (1, T)
-        uv = payload["uv"].float()  # (1, T)
-        rms = payload["rms"].float()  # (1, T)
-        hnr = payload["hnr"].float()  # (1, T)
-        flux = payload["flux"].float()  # (1, T)
+        mel = payload["mel"].float()
+        content = payload["content"].float()
+        f0 = payload["f0"].float()
+        uv = payload["uv"].float()
+        rms = payload["rms"].float()
+        hnr = payload["hnr"].float()
+        flux = payload["flux"].float()
 
         t = mel.shape[-1]
         if self.split == "train":
             start = random.randint(0, max(0, t - self.segment_frames))
             length = self.segment_frames
         else:
-            # Keep full validation clip rounded up to multiple of 32 (capped at 512 frames ~5.5s)
             start = 0
             length = min(512, max(64, ((t + 31) // 32) * 32))
 
@@ -499,14 +542,28 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
 def build_dataloaders(
     data_dir: str | Path,
     *,
+    content_model: str = DEFAULT_CONTENT_MODEL,
+    use_pretrained: bool = True,
     batch_size: int = 32,
     num_workers: int = 4,
     segment_frames: int = 192,
     female_sample_weight: float = 0.78,
 ) -> tuple[DataLoader[dict[str, Any]], CachedMelFeatureDataset, CachedMelFeatureDataset]:
     """Create gender-balanced training DataLoader and validation dataset."""
-    train_ds = CachedMelFeatureDataset(data_dir, split="train", segment_frames=segment_frames)
-    val_ds = CachedMelFeatureDataset(data_dir, split="val", segment_frames=segment_frames)
+    train_ds = CachedMelFeatureDataset(
+        data_dir,
+        content_model=content_model,
+        use_pretrained=use_pretrained,
+        split="train",
+        segment_frames=segment_frames,
+    )
+    val_ds = CachedMelFeatureDataset(
+        data_dir,
+        content_model=content_model,
+        use_pretrained=use_pretrained,
+        split="val",
+        segment_frames=segment_frames,
+    )
 
     n_fem = sum(1 for it in train_ds.items if it["is_female"])
     n_male = max(1, len(train_ds.items) - n_fem)

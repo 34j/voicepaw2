@@ -506,6 +506,7 @@ def _run_worker(
             f"voicepaw2 train --data-dir /content/data/genshin_ja "
             f"--output-dir /content/runs/voicepaw2 "
             f"--arch {arch} "
+            f"--content-model {args.content_model} "
             f"--max-steps {args.steps_per_arch} "
             f"--batch-size {args.batch_size} "
             f"{'--auto-batch-size' if args.auto_batch_size else '--no-auto-batch-size'} "
@@ -537,10 +538,8 @@ if [ ! -f /content/data/genshin_ja/manifest.json ]; then
   echo "[remote:{worker}] Preparing curated Genshin Japanese dataset (preset={args.preset})..."
   voicepaw2 prepare --output-dir /content/data/genshin_ja --preset {args.preset} --max-clips-per-speaker {args.max_clips_per_speaker} --cleanup-zips
 fi
-if [ ! -f /content/data/genshin_ja/cache/cache_meta.json ]; then
-  echo "[remote:{worker}] Pre-extracting BigVGAN-v2 mel + WavLM cache..."
-  voicepaw2 cache --data-dir /content/data/genshin_ja
-fi
+echo "[remote:{worker}] Ensuring BigVGAN-v2 mel + {args.content_model} feature cache..."
+voicepaw2 cache --data-dir /content/data/genshin_ja --content-model {args.content_model}
 {train_block}
 echo "WORKER_DONE::{session_name}"
 """
@@ -655,6 +654,11 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--max-batch-size", type=int, default=128)
     parser.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
+    parser.add_argument(
+        "--content-model",
+        default="facebook/w2v-bert-2.0",
+        help="Permissive Hugging Face speech content encoder (e.g. facebook/w2v-bert-2.0 [MIT] or prj-beatrice/japanese-hubert-base-phoneme-ctc-v4 [Apache-2.0]).",
+    )
     parser.add_argument(
         "--auto-batch-size",
         action=argparse.BooleanOptionalAction,

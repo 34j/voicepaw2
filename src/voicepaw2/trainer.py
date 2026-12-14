@@ -29,8 +29,10 @@ from torch import Tensor
 from tqdm import tqdm
 
 from .content import (
+    DEFAULT_CONTENT_DIM,
+    DEFAULT_CONTENT_MODEL,
     CachedMelFeatureDataset,
-    WavLMContentExtractor,
+    SpeechContentExtractor,
     build_dataloaders,
     extract_prosody_93hz,
     knn_replace_content,
@@ -154,6 +156,7 @@ def _probe_batch_size(
         model_dim=cfg.model_dim,
         num_layers=cfg.num_layers,
         num_heads=cfg.num_heads,
+        content_dim=cfg.content_dim,
     ).to(device)
     probe_ema = ModelEMA(probe_model)
     probe_opt = build_optimizer(probe_model, optimizer_name=cfg.optimizer)
@@ -167,7 +170,7 @@ def _probe_batch_size(
             torch.cuda.reset_peak_memory_stats(device)
             t = cfg.segment_frames
             mel = torch.randn(cand, 100, t, device=device)
-            content = torch.randn(cand, 768, t, device=device)
+            content = torch.randn(cand, cfg.content_dim, t, device=device)
             f0 = torch.full((cand, 1, t), 260.0, device=device)
             uv = torch.ones(cand, 1, t, device=device)
             rms = torch.zeros(cand, 1, t, device=device)
@@ -359,11 +362,13 @@ def train_model(cfg: TrainConfig) -> Path:
     random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
 
-    prepare_feature_cache(
+    cache_dir = prepare_feature_cache(
         cfg.data_dir,
-        use_wavlm=cfg.use_wavlm,
-        wavlm_model=cfg.wavlm_model,
+        use_pretrained=cfg.use_pretrained_content,
+        content_model=cfg.content_model,
     )
+    cache_meta = json.loads((cache_dir / "cache_meta.json").read_text(encoding="utf-8"))
+    cfg.content_dim = int(cache_meta.get("content_dim", cfg.content_dim))
 
     arch_tag = cfg.arch
     out_dir = Path(cfg.output_dir) / arch_tag
@@ -386,6 +391,8 @@ def train_model(cfg: TrainConfig) -> Path:
 
     train_loader, train_ds, val_ds = build_dataloaders(
         cfg.data_dir,
+        content_model=cfg.content_model,
+        use_pretrained=cfg.use_pretrained_content,
         batch_size=cfg.batch_size,
         num_workers=cfg.num_workers,
         segment_frames=cfg.segment_frames,
@@ -398,6 +405,7 @@ def train_model(cfg: TrainConfig) -> Path:
         model_dim=cfg.model_dim,
         num_layers=cfg.num_layers,
         num_heads=cfg.num_heads,
+        content_dim=cfg.content_dim,
     )
     n_params = sum(p.numel() for p in model.parameters())
     logger.info(
@@ -613,15 +621,17 @@ class VoiceConverter:
         speaker_banks_path: str | Path | None = None,
         device: str | None = None,
         use_pretrained_vocoder: bool = True,
-        use_wavlm: bool = True,
+        use_pretrained_content: bool = True,
     ) -> None:
-        """Load safetensors checkpoint, metadata, WavLM encoder, and frozen BigVGAN-v2."""
+        """Load safetensors checkpoint, metadata, speech content encoder, and frozen BigVGAN-v2."""
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         ckpt = Path(checkpoint_path)
         meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
         cfg_d = meta["config"]
         self.speakers: list[dict[str, Any]] = meta["speakers"]
         self.speaker_by_name = {s["name"].lower(): s for s in self.speakers}
+        content_model = str(cfg_d.get("content_model", DEFAULT_CONTENT_MODEL))
+        content_dim = int(cfg_d.get("content_dim", DEFAULT_CONTENT_DIM))
 
         self.model = create_model(
             cfg_d["arch"],
@@ -633,13 +643,18 @@ class VoiceConverter:
             model_dim=int(cfg_d.get("model_dim", 384)),
             num_layers=int(cfg_d.get("num_layers", 8)),
             num_heads=int(cfg_d.get("num_heads", 8)),
+            content_dim=content_dim,
         )
         self.model.load_state_dict(load_file(str(ckpt), device="cpu"), strict=True)
         self.model.eval().to(self.device)
 
         self.mel_ext = BigVGANMelSpectrogram().to(self.device)
-        self.wavlm = WavLMContentExtractor(use_pretrained=use_wavlm).to(self.device)
-        self.wavlm.load(self.device)
+        self.content_ext = SpeechContentExtractor(
+            content_model,
+            use_pretrained=use_pretrained_content,
+            fallback_dim=content_dim,
+        ).to(self.device)
+        self.content_ext.load(self.device)
         self.vocoder = BigVGANv2Vocoder(use_pretrained=use_pretrained_vocoder)
         self.vocoder.load(self.device)
 
@@ -675,7 +690,7 @@ class VoiceConverter:
         wav_t = torch.from_numpy(audio).unsqueeze(0).to(self.device)
         feats = extract_prosody_93hz(wav_t, mel_extractor=self.mel_ext)
         n_frames = feats["mel"].shape[-1]
-        content = self.wavlm(wav_t, target_frames=n_frames, mel_fallback=feats["mel"])
+        content = self.content_ext(wav_t, target_frames=n_frames, mel_fallback=feats["mel"])
 
         tgt_bank = self.speaker_banks.get(tgt_id)
         if tgt_bank is not None and index_rate > 0.0:

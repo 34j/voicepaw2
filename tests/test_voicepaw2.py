@@ -104,7 +104,7 @@ def test_architectures_muon_and_sampling(arch: ArchName) -> None:
 
     bsz, t = 4, 64
     mel = torch.randn(bsz, BIGVGAN_N_MELS, t) - 5.0
-    content = torch.randn(bsz, 768, t)
+    content = torch.randn(bsz, 1024, t)
     f0 = torch.full((bsz, 1, t), 280.0)
     uv = torch.ones(bsz, 1, t)
     rms = torch.zeros(bsz, 1, t)
@@ -129,9 +129,9 @@ def test_architectures_muon_and_sampling(arch: ArchName) -> None:
     opt.step()
     ema.update(model, step=1)
 
-    bank = torch.randn(32, 768)
+    bank = torch.randn(32, 1024)
     ret = knn_replace_content(content[:1], bank, index_rate=0.5, top_k=4)
-    assert ret.shape == (1, 768, t)
+    assert ret.shape == (1, 1024, t)
 
     mel_1 = ema.shadow.sample_mel(
         content=ret,
@@ -167,7 +167,7 @@ def test_end_to_end_cache_train_resume_arena_and_convert(tmp_path: Path) -> None
     data_dir = _write_synthetic_dataset(tmp_path / "data")
     out_dir = tmp_path / "runs"
 
-    cache_dir = prepare_feature_cache(data_dir, use_wavlm=False, device="cpu")
+    cache_dir = prepare_feature_cache(data_dir, use_pretrained=False, device="cpu")
     assert (cache_dir / "speaker_banks.pt").exists()
 
     cfg = TrainConfig(
@@ -185,7 +185,7 @@ def test_end_to_end_cache_train_resume_arena_and_convert(tmp_path: Path) -> None
         mixed_precision="no",
         val_every=2,
         save_every=2,
-        use_wavlm=False,
+        use_pretrained_content=False,
         use_pretrained_vocoder=False,
         logger="tensorboard",
     )
@@ -208,7 +208,7 @@ def test_end_to_end_cache_train_resume_arena_and_convert(tmp_path: Path) -> None
         speaker_banks_path=cache_dir / "speaker_banks.pt",
         device="cpu",
         use_pretrained_vocoder=False,
-        use_wavlm=False,
+        use_pretrained_content=False,
     )
     out_wav = conv.convert_file(
         data_dir / "wavs" / "Dainsleif" / "clip_002.wav",

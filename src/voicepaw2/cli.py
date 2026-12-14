@@ -53,11 +53,16 @@ def prepare(
 @app.command
 def cache(
     data_dir: str = "data/genshin_ja",
-    use_wavlm: bool = True,
+    content_model: str = "facebook/w2v-bert-2.0",
+    use_pretrained_content: bool = True,
 ) -> None:
-    """Pre-extract BigVGAN-v2 100-band mel, frozen WavLM content, prosody & anime kNN banks."""
+    """Pre-extract BigVGAN-v2 100-band mel, permissive speech content, prosody & kNN banks."""
     _configure_logging()
-    cache_dir = prepare_feature_cache(data_dir, use_wavlm=use_wavlm)
+    cache_dir = prepare_feature_cache(
+        data_dir,
+        use_pretrained=use_pretrained_content,
+        content_model=content_model,
+    )
     print(f"Prepared feature cache: {cache_dir}")
 
 
@@ -84,7 +89,8 @@ def train(
     val_steps: int = 4,
     val_cfg_scale: float = 1.75,
     val_index_rate: float = 0.45,
-    use_wavlm: bool = True,
+    content_model: str = "facebook/w2v-bert-2.0",
+    use_pretrained_content: bool = True,
     use_pretrained_vocoder: bool = True,
     resume: bool = True,
     hf_repo: str | None = None,
@@ -114,7 +120,8 @@ def train(
         val_steps=val_steps,
         val_cfg_scale=val_cfg_scale,
         val_index_rate=val_index_rate,
-        use_wavlm=use_wavlm,
+        content_model=content_model,
+        use_pretrained_content=use_pretrained_content,
         use_pretrained_vocoder=use_pretrained_vocoder,
         resume=resume,
         hf_repo=hf_repo,

@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from voicepaw2.content import WAVLM_DIM
+from voicepaw2.content import DEFAULT_CONTENT_DIM
 from voicepaw2.vocoder import BIGVGAN_N_MELS, denormalize_mel, normalize_mel
 
 from .blocks import (
@@ -84,7 +84,7 @@ class ConditionEncoder(nn.Module):
         num_speakers: int,
         model_dim: int,
         *,
-        content_in_dim: int = WAVLM_DIM,
+        content_in_dim: int = DEFAULT_CONTENT_DIM,
         bottleneck_dim: int = 64,
         speaker_dim: int = 128,
         cfg_drop_prob: float = 0.12,
@@ -317,7 +317,7 @@ class ResidualMeanFlowVC(nn.Module):
         model_dim: int = 384,
         num_layers: int = 8,
         num_heads: int = 8,
-        content_dim: int = WAVLM_DIM,
+        content_dim: int = DEFAULT_CONTENT_DIM,
     ) -> None:
         """Build selected backbone + ConditionEncoder + Shortcut MeanFlow heads."""
         super().__init__()
