@@ -1,7 +1,7 @@
 """Frozen WavLM phonetic content extraction, prosody extraction, kNN target banks & disk cache.
 
 Designed for fast-converging zero-GAN anime voice conversion:
-1. Pre-extracts once per clip (cached as ``cache_v2/*.pt``):
+1. Pre-extracts once per clip (cached as ``cache/*.pt``):
    - Exact BigVGAN-v2 100-band 24 kHz log-mel ``(100, T)``
    - Frozen ``microsoft/wavlm-base-plus`` layers 6+9 average ``(768, T)``
    - Clean expressive prosody at 93.75 Hz: ``f0``, ``uv``, ``rms``, ``hnr``, ``flux``
@@ -69,7 +69,7 @@ def _build_dsp_extractor_93hz(device: torch.device) -> InstrumentFeatureExtracto
     return InstrumentFeatureExtractor(audio_cfg).to(device)
 
 
-def _parse_manifest_v2(
+def _parse_manifest(
     manifest: dict[str, Any],
 ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
     """Normalize ``genshin.py`` manifest (``train``/``val`` + ``speaker_id``/``gender``)."""
@@ -291,7 +291,7 @@ def knn_replace_content(
     return blended.transpose(1, 2).to(orig_dtype)
 
 
-def prepare_feature_cache_v2(
+def prepare_feature_cache(
     data_dir: str | Path,
     *,
     use_wavlm: bool = True,
@@ -307,8 +307,8 @@ def prepare_feature_cache_v2(
         raise FileNotFoundError(msg)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    _speakers, items = _parse_manifest_v2(manifest)
-    cache_dir = root / "cache_v2"
+    _speakers, items = _parse_manifest(manifest)
+    cache_dir = root / "cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_meta_path = cache_dir / "cache_meta.json"
     banks_path = cache_dir / "speaker_banks.pt"
@@ -317,7 +317,7 @@ def prepare_feature_cache_v2(
         meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
         if meta.get("use_wavlm") == use_wavlm and meta.get("num_items") == len(items):
             logger.info(
-                "Reusing existing v2 feature cache in %s (%d clips)", cache_dir, meta["num_items"]
+                "Reusing existing feature cache in %s (%d clips)", cache_dir, meta["num_items"]
             )
             return cache_dir
 
@@ -329,7 +329,7 @@ def prepare_feature_cache_v2(
 
     bank_pools: dict[int, list[Tensor]] = {}
 
-    for idx, item in enumerate(tqdm(items, desc="Caching v2 features (BigVGAN mel + WavLM)")):
+    for idx, item in enumerate(tqdm(items, desc="Caching features (BigVGAN mel + WavLM)")):
         out_pt = cache_dir / f"{idx:06d}.pt"
         spk_id = int(item["speaker_id"])
 
@@ -405,7 +405,7 @@ def prepare_feature_cache_v2(
         encoding="utf-8",
     )
     logger.info(
-        "Built v2 feature cache in %s (%d clips, %d speaker WavLM banks)",
+        "Built feature cache in %s (%d clips, %d speaker WavLM banks)",
         cache_dir,
         len(items),
         len(speaker_banks),
@@ -423,14 +423,14 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
         split: str = "train",
         segment_frames: int = 192,  # ~2.05 s at 93.75 Hz (divisible by 32 for chunked DeltaNet!)
     ) -> None:
-        """Load manifest index pointing to ``cache_v2/*.pt``."""
+        """Load manifest index pointing to ``cache/*.pt``."""
         self.root = Path(data_dir)
-        self.cache_dir = self.root / "cache_v2"
+        self.cache_dir = self.root / "cache"
         self.split = split
         self.segment_frames = segment_frames
 
         manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
-        self.speakers, all_items = _parse_manifest_v2(manifest)
+        self.speakers, all_items = _parse_manifest(manifest)
         self.female_speaker_ids = [sid for sid, s in self.speakers.items() if bool(s["is_female"])]
         self.male_speaker_ids = [
             sid for sid, s in self.speakers.items() if not bool(s["is_female"])
@@ -496,7 +496,7 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
         }
 
 
-def build_v2_dataloaders(
+def build_dataloaders(
     data_dir: str | Path,
     *,
     batch_size: int = 32,
@@ -504,7 +504,7 @@ def build_v2_dataloaders(
     segment_frames: int = 192,
     female_sample_weight: float = 0.78,
 ) -> tuple[DataLoader[dict[str, Any]], CachedMelFeatureDataset, CachedMelFeatureDataset]:
-    """Create gender-balanced training DataLoader and validation dataset for v2."""
+    """Create gender-balanced training DataLoader and validation dataset."""
     train_ds = CachedMelFeatureDataset(data_dir, split="train", segment_frames=segment_frames)
     val_ds = CachedMelFeatureDataset(data_dir, split="val", segment_frames=segment_frames)
 

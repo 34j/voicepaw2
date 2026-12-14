@@ -1,4 +1,4 @@
-"""2025-2026 neural building blocks for voicepaw2 v2.
+"""2025-2026 neural building blocks for voicepaw2.
 
 Includes:
 - Norms: ``RMSNorm`` & ``DyT`` (Dynamic Tanh, CVPR 2025 — norm-free fast inference)

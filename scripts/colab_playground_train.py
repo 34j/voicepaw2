@@ -5,7 +5,7 @@ Migrated from raw `colab` CLI to `colab-playground ctl` so all runtimes, burn ra
 cost guards, auto-stop timers, and live `ctl exec` outputs appear directly inside
 the Colab Playground desktop app.
 
-Supports running multiple accelerators simultaneously (default: **A100** + **L4** for v2):
+Supports running multiple accelerators simultaneously (default: **A100** + **L4**):
 - Worker 1 (`voicepaw2-a100`, `--hardware A100`): trains `deltanet_meanflow`
 - Worker 2 (`voicepaw2-l4`, `--hardware L4`): trains `rwkv7_resflow,convnext_snake_cfm`
 
@@ -501,58 +501,27 @@ def _run_worker(
             if args.hf_repo
             else ""
         )
-        if args.generation == "v2":
-            train_lines = [
-                f"echo '[remote:{worker}] === Training v2 {arch} ==='\n"
-                f"voicepaw2 train-v2 --data-dir /content/data/genshin_ja "
-                f"--output-dir /content/runs/voicepaw2_v2 "
-                f"--arch {arch} "
-                f"--max-steps {args.steps_per_arch} "
-                f"--batch-size {args.batch_size} "
-                f"{'--auto-batch-size' if args.auto_batch_size else '--no-auto-batch-size'} "
-                f"--max-batch-size {args.max_batch_size} "
-                f"--optimizer {args.optimizer} "
-                f"--save-every {args.save_every} "
-                f"--val-every {args.val_every} "
-                f"--mixed-precision bf16 "
-                f"--logger {args.logger} "
-                f"--resume "
-                f"{hf_flags}"
-                for arch in remaining
-            ]
-            prepare_v2_cmd = (
-                "if [ ! -f /content/data/genshin_ja/cache_v2/cache_meta.json ]; then\n"
-                f'  echo "[remote:{worker}] Pre-extracting BigVGAN-v2 mel + WavLM cache..."\n'
-                "  voicepaw2 prepare-v2 --data-dir /content/data/genshin_ja\n"
-                "fi"
-            )
-            ssl_extra = "transformers"
-        else:
-            train_lines = [
-                f"echo '[remote:{worker}] === Training {arch} ==='\n"
-                f"voicepaw2 train --data-dir /content/data/genshin_ja "
-                f"--output-dir /content/runs/voicepaw2 "
-                f"--arch {arch} "
-                f"--max-steps {args.steps_per_arch} "
-                f"--gan-start-step {args.gan_start_step} "
-                f"--batch-size {args.batch_size} "
-                f"{'--auto-batch-size' if args.auto_batch_size else '--no-auto-batch-size'} "
-                f"--max-batch-size {args.max_batch_size} "
-                f"--save-every {args.save_every} "
-                f"--val-every {args.val_every} "
-                f"--mixed-precision bf16 "
-                f"--logger {args.logger} "
-                f"--resume "
-                f"{hf_flags}"
-                f"{'--use-ssl' if args.use_ssl else '--no-use-ssl'}"
-                for arch in remaining
-            ]
-            prepare_v2_cmd = ""
-            ssl_extra = "transformers" if args.use_ssl else ""
-
+        train_lines = [
+            f"echo '[remote:{worker}] === Training {arch} ==='\n"
+            f"voicepaw2 train --data-dir /content/data/genshin_ja "
+            f"--output-dir /content/runs/voicepaw2 "
+            f"--arch {arch} "
+            f"--max-steps {args.steps_per_arch} "
+            f"--batch-size {args.batch_size} "
+            f"{'--auto-batch-size' if args.auto_batch_size else '--no-auto-batch-size'} "
+            f"--max-batch-size {args.max_batch_size} "
+            f"--optimizer {args.optimizer} "
+            f"--save-every {args.save_every} "
+            f"--val-every {args.val_every} "
+            f"--mixed-precision bf16 "
+            f"--logger {args.logger} "
+            f"--resume "
+            f"{hf_flags}"
+            for arch in remaining
+        ]
         train_block = "\n".join(train_lines)
         mlflow_extra = "mlflow" if args.logger in {"mlflow", "both"} else ""
-        extra_pkgs = " ".join(p for p in [ssl_extra, mlflow_extra] if p)
+        extra_pkgs = " ".join(p for p in ["transformers", mlflow_extra] if p)
 
         remote_bash = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -563,12 +532,15 @@ fi
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 pip install -q --upgrade pip uv
 uv pip install --system --quiet --reinstall 'git+{args.repo_url}' {extra_pkgs}
-mkdir -p /content/runs/voicepaw2 /content/runs/voicepaw2_v2
+mkdir -p /content/runs/voicepaw2
 if [ ! -f /content/data/genshin_ja/manifest.json ]; then
   echo "[remote:{worker}] Preparing curated Genshin Japanese dataset (preset={args.preset})..."
   voicepaw2 prepare --output-dir /content/data/genshin_ja --preset {args.preset} --max-clips-per-speaker {args.max_clips_per_speaker} --cleanup-zips
 fi
-{prepare_v2_cmd}
+if [ ! -f /content/data/genshin_ja/cache/cache_meta.json ]; then
+  echo "[remote:{worker}] Pre-extracting BigVGAN-v2 mel + WavLM cache..."
+  voicepaw2 cache --data-dir /content/data/genshin_ja
+fi
 {train_block}
 echo "WORKER_DONE::{session_name}"
 """
@@ -669,12 +641,6 @@ def main() -> None:
     )
     parser.add_argument("--cp-bin", default=None, help="Path to colab-playground binary")
     parser.add_argument(
-        "--generation",
-        choices=["v2", "v1"],
-        default="v2",
-        help="Training generation: v2 (2026 Zero-GAN Residual MeanFlow + BigVGAN-v2) or legacy v1.",
-    )
-    parser.add_argument(
         "--workers",
         default=(
             "A100:voicepaw2-a100:deltanet_meanflow;L4:voicepaw2-l4:rwkv7_resflow,convnext_snake_cfm"
@@ -686,7 +652,6 @@ def main() -> None:
         "--preset", choices=["compact", "balanced", "full_anime"], default="balanced"
     )
     parser.add_argument("--steps-per-arch", type=int, default=50_000)
-    parser.add_argument("--gan-start-step", type=int, default=8_000)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--max-batch-size", type=int, default=128)
     parser.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
@@ -698,7 +663,6 @@ def main() -> None:
     parser.add_argument("--save-every", type=int, default=2000)
     parser.add_argument("--val-every", type=int, default=2000)
     parser.add_argument("--max-clips-per-speaker", type=int, default=900)
-    parser.add_argument("--use-ssl", action="store_true")
     parser.add_argument(
         "--logger", choices=["tensorboard", "mlflow", "both"], default="tensorboard"
     )

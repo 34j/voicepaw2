@@ -1,13 +1,11 @@
-"""Accelerate-based training engine & multi-architecture Arena for voicepaw2.
+"""Zero-GAN Residual MeanFlow Training Engine & Inference for voicepaw2.
 
-Supports:
-- Mixed-precision bf16 training with Hugging Face Accelerate
-- Asymmetric masculinizing source perturbation + GRL gender/speaker disentanglement
-- Elastic Matryoshka multi-width training + SSL-ON -> SSL-OFF in-place self-distillation
-- Two-stage training: Stage 1 (spectral + expression + GRL) -> Stage 2 (Real-Only MPD+MRSD GAN
-  + cross-gender real deep-male -> cute-anime adversarial realism!)
-- Live validation conversion of real deep Japanese male voices into cute anime targets
-- Simultaneous multi-architecture Arena mode comparing all 3 paradigms under one logger
+Highlights:
+- Pure Residual Shortcut / MeanFlow in exact BigVGAN-v2 100-band 24 kHz mel space (ZERO GAN!)
+- Pre-cached WavLM + BigVGAN mel + 93.75 Hz prosody for 10-20x faster throughput on A100/L4
+- Cautious Muon + AdamW hybrid optimizer + Warmup-Cosine LR + EMA (0.999)
+- Validation with frozen pretrained BigVGAN-v2 + RVC/kNN-VC soft content retrieval + CFG
+- Autonomous Hugging Face Hub auto-resume & background auto-save (safe when PC is shut down)
 """
 
 from __future__ import annotations
@@ -15,34 +13,35 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import random
 from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
+import soundfile as sf
 import torch
-import torch.nn.functional as F
 from accelerate import Accelerator
 from safetensors.torch import load_file, save_file
-from torch import Tensor, nn
+from scipy.signal import resample_poly
+from torch import Tensor
 from tqdm import tqdm
 
-from .data.dataset import VoiceDataset, build_dataloaders
-from .dsp import InstrumentFeatureExtractor, map_pitch_to_target, shift_yingram_semitones
+from .content import (
+    CachedMelFeatureDataset,
+    WavLMContentExtractor,
+    build_dataloaders,
+    extract_prosody_93hz,
+    knn_replace_content,
+    prepare_feature_cache,
+)
+from .dsp import map_pitch_to_target
 from .hf_sync import HFCheckpointSyncer, pull_arch_from_hf
 from .logging_utils import ExperimentLogger
-from .losses import (
-    AnimeClarityMelLoss,
-    CombinedAudioDiscriminator,
-    ExpressionPreservationLoss,
-    MultiResolutionSTFTLoss,
-    feature_matching_loss,
-    hinge_disc_loss,
-    hinge_gen_loss,
-)
-from .models import ALL_ARCHS, ModelOutput, create_model
-from .perturbation import MasculinizingPerturber
-from .ssl import OptionalSSLAnchor
+from .models import ALL_ARCHS, ResidualMeanFlowVC, create_model
+from .optim import ModelEMA, build_optimizer, update_cosine_lr
+from .vocoder import BIGVGAN_SR, BigVGANMelSpectrogram, BigVGANv2Vocoder
 
 if TYPE_CHECKING:
     from .config import ArchName, TrainConfig
@@ -50,12 +49,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _count_params(module: nn.Module) -> int:
-    return sum(p.numel() for p in module.parameters())
-
-
 def _save_checkpoint(
-    model: nn.Module,
+    model: ResidualMeanFlowVC,
     cfg: TrainConfig,
     speakers: dict[int, dict[str, Any]],
     out_dir: Path,
@@ -64,30 +59,29 @@ def _save_checkpoint(
     ckpt_dir = out_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     weights_path = ckpt_dir / f"{tag}.safetensors"
-    tmp_weights = ckpt_dir / f".{tag}.safetensors.tmp"
+    tmp_w = ckpt_dir / f".{tag}.safetensors.tmp"
     state = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
-    save_file(state, str(tmp_weights))
-    tmp_weights.replace(weights_path)
+    save_file(state, str(tmp_w))
+    tmp_w.replace(weights_path)
     meta = {
         "config": asdict(cfg),
         "speakers": list(speakers.values()),
     }
     meta_path = ckpt_dir / f"{tag}.json"
-    tmp_meta = ckpt_dir / f".{tag}.json.tmp"
-    tmp_meta.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp_meta.replace(meta_path)
+    tmp_m = ckpt_dir / f".{tag}.json.tmp"
+    tmp_m.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_m.replace(meta_path)
     return weights_path
 
 
-def _save_training_state(
+def _save_state(
     *,
     out_dir: Path,
     step: int,
     best_mel: float,
     done: bool,
-    disc: nn.Module,
-    opt_g: torch.optim.Optimizer,
-    opt_d: torch.optim.Optimizer,
+    ema: ModelEMA[ResidualMeanFlowVC],
+    opt: torch.optim.Optimizer,
 ) -> Path:
     ckpt_dir = out_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -97,38 +91,34 @@ def _save_training_state(
         "step": step,
         "best_mel": best_mel,
         "done": done,
-        "disc": {k: v.detach().cpu() for k, v in disc.state_dict().items()},
-        "opt_g": opt_g.state_dict(),
-        "opt_d": opt_d.state_dict(),
+        "ema": {k: v.detach().cpu() for k, v in ema.state_dict().items()},
+        "opt": opt.state_dict(),
     }
     torch.save(payload, tmp_path)
     tmp_path.replace(state_path)
     return state_path
 
 
-def _try_resume_training_state(
+def _try_resume(
     *,
     out_dir: Path,
-    model: nn.Module,
-    disc: nn.Module,
-    opt_g: torch.optim.Optimizer,
-    opt_d: torch.optim.Optimizer,
+    model: ResidualMeanFlowVC,
+    ema: ModelEMA[ResidualMeanFlowVC],
+    opt: torch.optim.Optimizer,
     device: torch.device,
 ) -> tuple[int, float, bool]:
-    """Load latest safetensors weights + optimizer/discriminator state if present."""
     ckpt_dir = out_dir / "checkpoints"
     weights_path = ckpt_dir / "latest.safetensors"
     state_path = ckpt_dir / "latest_state.pt"
     if not weights_path.exists() or not state_path.exists():
         return 0, float("inf"), False
-
     try:
-        state_dict = load_file(str(weights_path), device="cpu")
-        model.load_state_dict(state_dict, strict=True)
+        model.load_state_dict(load_file(str(weights_path), device="cpu"), strict=True)
         payload = torch.load(state_path, map_location=device, weights_only=False)
-        disc.load_state_dict(payload["disc"], strict=True)
-        opt_g.load_state_dict(payload["opt_g"])
-        opt_d.load_state_dict(payload["opt_d"])
+        if "ema" in payload:
+            ema.load_state_dict({k: v.to(device) for k, v in payload["ema"].items()})
+        if "opt" in payload:
+            opt.load_state_dict(payload["opt"])
         step = int(payload.get("step", 0))
         best_mel = float(payload.get("best_mel", float("inf")))
         done = bool(payload.get("done", False))
@@ -140,418 +130,339 @@ def _try_resume_training_state(
             done,
         )
     except (OSError, RuntimeError, KeyError, ValueError) as exc:
-        logger.warning("Failed to resume checkpoint in %s (%s); starting fresh.", ckpt_dir, exc)
+        logger.warning("Failed resuming checkpoint in %s (%s); starting fresh.", ckpt_dir, exc)
         return 0, float("inf"), False
     else:
         return step, best_mel, done
 
 
-def _prepare_batch_inputs(
+def _probe_batch_size(
     *,
-    wav_clean: Tensor,
-    is_female: Tensor,
-    perturber: MasculinizingPerturber,
-    extractor: InstrumentFeatureExtractor,
-    ssl_anchor: OptionalSSLAnchor,
     cfg: TrainConfig,
-) -> tuple[dict[str, Tensor], dict[str, Tensor], Tensor | None]:
-    """Perturb source audio into low-male-like inputs and extract aligned 50 Hz features."""
-    wav_src, shift_st = perturber(wav_clean, is_female=is_female)
-    src_feats = extractor.extract_spectral_and_expression(wav_src)
-    tgt_feats = extractor.extract_spectral_and_expression(wav_clean)
+    num_speakers: int,
+    device: torch.device,
+) -> int:
+    """Safely probe the largest VRAM-fitting batch size for ResidualMeanFlowVC on CUDA."""
+    if not cfg.auto_batch_size or device.type != "cuda":
+        return cfg.batch_size
 
-    # Shift the perturbed Yingram back by -shift_st so it aligns with clean target pitch register
-    yingram_aligned = shift_yingram_semitones(src_feats["yingram"], -shift_st, cfg.audio)
-    src_feats["yingram_aligned"] = yingram_aligned
+    total_vram = torch.cuda.get_device_properties(device).total_memory
+    limit_bytes = int(total_vram * cfg.target_vram_fraction)
+    probe_model = create_model(
+        cfg.arch,
+        num_speakers=num_speakers,
+        model_dim=cfg.model_dim,
+        num_layers=cfg.num_layers,
+        num_heads=cfg.num_heads,
+    ).to(device)
+    probe_ema = ModelEMA(probe_model)
+    probe_opt = build_optimizer(probe_model, optimizer_name=cfg.optimizer)
+    use_bf16 = cfg.mixed_precision == "bf16"
 
-    ssl_feat = ssl_anchor(wav_src, target_frames=tgt_feats["mel"].shape[-1])
-    return src_feats, tgt_feats, ssl_feat
+    best_bs = cfg.batch_size
+    cand = cfg.batch_size
+    while cand <= cfg.max_batch_size:
+        try:
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+            t = cfg.segment_frames
+            mel = torch.randn(cand, 100, t, device=device)
+            content = torch.randn(cand, 768, t, device=device)
+            f0 = torch.full((cand, 1, t), 260.0, device=device)
+            uv = torch.ones(cand, 1, t, device=device)
+            rms = torch.zeros(cand, 1, t, device=device)
+            hnr = torch.full((cand, 1, t), 0.7, device=device)
+            flux = torch.zeros(cand, 1, t, device=device)
+            spk = torch.zeros(cand, dtype=torch.long, device=device)
+
+            probe_opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=use_bf16, dtype=torch.bfloat16):
+                losses = probe_model.compute_loss(
+                    mel_gt=mel,
+                    content=content,
+                    target_f0=f0,
+                    uv=uv,
+                    rms=rms,
+                    hnr=hnr,
+                    flux=flux,
+                    speaker_id=spk,
+                    ema_model=probe_ema.shadow,
+                )
+            losses.total.backward()
+            probe_opt.step()
+            torch.cuda.synchronize(device)
+            peak = torch.cuda.max_memory_allocated(device)
+            logger.info(
+                "Auto-batch probe[%s]: bs=%d -> peak %.2f / %.2f GB",
+                cfg.arch,
+                cand,
+                peak / 1e9,
+                total_vram / 1e9,
+            )
+            if peak <= limit_bytes:
+                best_bs = cand
+                if cand * 2 <= cfg.max_batch_size:
+                    cand *= 2
+                elif cand < cfg.max_batch_size:
+                    cand += 16
+                else:
+                    cand = cfg.max_batch_size + 1
+            else:
+                break
+        except (torch.cuda.OutOfMemoryError, RuntimeError):
+            torch.cuda.empty_cache()
+            break
+
+    del probe_model, probe_ema, probe_opt
+    torch.cuda.empty_cache()
+    logger.info("Auto-batch selected bs=%d for %s", best_bs, cfg.arch)
+    return best_bs
 
 
 @torch.no_grad()
 def _run_validation(
     *,
-    model: nn.Module,
-    val_ds: VoiceDataset,
-    extractor: InstrumentFeatureExtractor,
-    ssl_anchor: OptionalSSLAnchor,
-    mel_loss_fn: AnimeClarityMelLoss,
-    stft_loss_fn: MultiResolutionSTFTLoss,
+    ema_model: ResidualMeanFlowVC,
+    val_ds: CachedMelFeatureDataset,
+    vocoder: BigVGANv2Vocoder,
     cfg: TrainConfig,
     exp_logger: ExperimentLogger,
     device: torch.device,
     step: int,
-    prefix: str = "val",
 ) -> dict[str, float]:
-    """Evaluate reconstruction AND real deep-male -> cute-anime conversion."""
-    model.eval()
-    mel_vals: list[float] = []
-    stft_vals: list[float] = []
+    """Evaluate 1-step & 4-step reconstruction mel L1 + real Dainsleif -> Nahida/Furina audio."""
+    ema_model.eval()
+    mel_l1_4: list[float] = []
+    mel_l1_1: list[float] = []
 
-    # 1) Evaluate up to 16 validation clips for reconstruction metrics
     n_eval = min(16, len(val_ds))
     for i in range(n_eval):
         item = val_ds[i]
-        wav = item["wav"].unsqueeze(0).to(device)
-        spk_id = item["speaker_id"].unsqueeze(0).to(device)
-        feats = extractor.extract_spectral_and_expression(wav)
-        ssl_feat = ssl_anchor(wav, target_frames=feats["mel"].shape[-1])
-        out: ModelOutput = model(
-            whitened=feats["whitened"],
-            yingram=feats["yingram"],
-            log_mag=feats["log_mag"],
-            target_f0=feats["f0"],
-            uv=feats["uv"],
-            rms=feats["rms"],
-            hnr=feats["hnr"],
-            flux=feats["flux"],
-            speaker_id=spk_id,
-            ssl_feat=ssl_feat,
-            width_scale=1.0,
-            pitch_lock=cfg.features.pitch_lock_default,
+        vf = int(item["valid_frames"])
+        mel_gt = item["mel"].unsqueeze(0).to(device)
+        content = item["content"].unsqueeze(0).to(device)
+        f0 = item["f0"].unsqueeze(0).to(device)
+        uv = item["uv"].unsqueeze(0).to(device)
+        rms = item["rms"].unsqueeze(0).to(device)
+        hnr = item["hnr"].unsqueeze(0).to(device)
+        flux = item["flux"].unsqueeze(0).to(device)
+        spk = item["speaker_id"].unsqueeze(0).to(device)
+
+        pred_4 = ema_model.sample_mel(
+            content=content,
+            target_f0=f0,
+            uv=uv,
+            rms=rms,
+            hnr=hnr,
+            flux=flux,
+            speaker_id=spk,
+            steps=cfg.val_steps,
+            cfg_scale=1.0,
+            seed=42,
         )
-        mel_vals.append(float(mel_loss_fn(out.wav, wav).item()))
-        stft_vals.append(float(stft_loss_fn(out.wav, wav).item()))
+        pred_1 = ema_model.sample_mel(
+            content=content,
+            target_f0=f0,
+            uv=uv,
+            rms=rms,
+            hnr=hnr,
+            flux=flux,
+            speaker_id=spk,
+            steps=1,
+            cfg_scale=1.0,
+            seed=42,
+        )
+        mel_l1_4.append(float(torch.abs(pred_4[..., :vf] - mel_gt[..., :vf]).mean().item()))
+        mel_l1_1.append(float(torch.abs(pred_1[..., :vf] - mel_gt[..., :vf]).mean().item()))
 
     metrics = {
-        f"{prefix}/mel_l1": sum(mel_vals) / max(len(mel_vals), 1),
-        f"{prefix}/stft": sum(stft_vals) / max(len(stft_vals), 1),
+        "val/mel_l1_4step": sum(mel_l1_4) / max(1, len(mel_l1_4)),
+        "val/mel_l1_1step": sum(mel_l1_1) / max(1, len(mel_l1_1)),
     }
+    exp_logger.log_scalars(metrics, step)
 
-    # 2) Live Real Deep-Male -> Cute Anime Female conversion samples!
     if val_ds.female_speaker_ids:
         target_fem_ids = val_ds.female_speaker_ids[:2]
         male_indices = [idx for idx, it in enumerate(val_ds.items) if not it["is_female"]]
         if not male_indices:
             male_indices = [0]
 
-        for m_idx in male_indices[:2]:
-            src_item = val_ds[m_idx]
-            src_wav = src_item["wav"].unsqueeze(0).to(device)
-            src_name = str(src_item["speaker"])
-            src_feats = extractor.extract_spectral_and_expression(src_wav)
-            ssl_feat = ssl_anchor(src_wav, target_frames=src_feats["mel"].shape[-1])
+        src_item = val_ds[male_indices[0]]
+        vf = int(src_item["valid_frames"])
+        src_name = str(src_item["speaker"])
+        src_mel = src_item["mel"].unsqueeze(0).to(device)
+        src_content = src_item["content"].unsqueeze(0).to(device)
+        src_f0 = src_item["f0"].unsqueeze(0).to(device)
+        src_uv = src_item["uv"].unsqueeze(0).to(device)
+        src_rms = src_item["rms"].unsqueeze(0).to(device)
+        src_hnr = src_item["hnr"].unsqueeze(0).to(device)
+        src_flux = src_item["flux"].unsqueeze(0).to(device)
 
-            if step in {0, cfg.val_every}:
-                exp_logger.log_audio(
-                    f"{prefix}_src/{src_name}", src_wav[0], cfg.audio.sample_rate, step
-                )
+        if step in {0, cfg.val_every}:
+            src_copy_wav = vocoder(src_mel[..., :vf])[0]
+            exp_logger.log_audio(f"val_src/{src_name}", src_copy_wav, BIGVGAN_SR, step)
 
-            for tgt_id in target_fem_ids:
-                tgt_meta = val_ds.speakers[tgt_id]
-                tgt_name = str(tgt_meta["name"])
-                mapped_f0, shift_st = map_pitch_to_target(
-                    f0=src_feats["f0"],
-                    uv=src_feats["uv"],
-                    src_log_mean=src_item["f0_log_mean"].unsqueeze(0).to(device),
-                    src_log_std=src_item["f0_log_std"].unsqueeze(0).to(device),
-                    tgt_log_mean=torch.tensor([float(tgt_meta["f0_log_mean"])], device=device),
-                    tgt_log_std=torch.tensor([float(tgt_meta["f0_log_std"])], device=device),
-                    f0_min=cfg.audio.f0_min,
-                    f0_max=cfg.audio.f0_max,
-                )
-                shifted_yin = shift_yingram_semitones(src_feats["yingram"], shift_st, cfg.audio)
-                out = model(
-                    whitened=src_feats["whitened"],
-                    yingram=shifted_yin,
-                    log_mag=src_feats["log_mag"],
-                    target_f0=mapped_f0,
-                    uv=src_feats["uv"],
-                    rms=src_feats["rms"],
-                    hnr=src_feats["hnr"],
-                    flux=src_feats["flux"],
-                    speaker_id=torch.tensor([tgt_id], device=device, dtype=torch.long),
-                    ssl_feat=ssl_feat,
-                    width_scale=1.0,
-                    pitch_lock=cfg.features.pitch_lock_default,
-                )
-                tag = f"{prefix}_vc/{src_name}_to_{tgt_name}"
-                exp_logger.log_audio(tag, out.wav[0], cfg.audio.sample_rate, step)
-                out_mel = mel_loss_fn.mel(out.wav)[0]
-                exp_logger.log_mel_image(f"{tag}_mel", out_mel, step)
+        for tgt_id in target_fem_ids:
+            tgt_meta = val_ds.speakers[tgt_id]
+            tgt_name = str(tgt_meta["name"])
+            mapped_f0, _ = map_pitch_to_target(
+                f0=src_f0,
+                uv=src_uv,
+                src_log_mean=src_item["f0_log_mean"].unsqueeze(0).to(device),
+                src_log_std=src_item["f0_log_std"].unsqueeze(0).to(device),
+                tgt_log_mean=torch.tensor([float(tgt_meta["f0_log_mean"])], device=device),
+                tgt_log_std=torch.tensor([float(tgt_meta["f0_log_std"])], device=device),
+            )
+            tgt_bank = val_ds.speaker_banks.get(tgt_id)
+            ret_content = (
+                knn_replace_content(src_content, tgt_bank, index_rate=cfg.val_index_rate)
+                if tgt_bank is not None
+                else src_content
+            )
+            tgt_spk = torch.tensor([tgt_id], dtype=torch.long, device=device)
 
-    exp_logger.log_scalars(metrics, step)
-    model.train()
+            mel_4 = ema_model.sample_mel(
+                content=ret_content,
+                target_f0=mapped_f0,
+                uv=src_uv,
+                rms=src_rms,
+                hnr=src_hnr,
+                flux=src_flux,
+                speaker_id=tgt_spk,
+                steps=cfg.val_steps,
+                cfg_scale=cfg.val_cfg_scale,
+                seed=42,
+            )
+            wav_4 = vocoder(mel_4[..., :vf])[0]
+            exp_logger.log_audio(f"val_vc_4step/{src_name}_to_{tgt_name}", wav_4, BIGVGAN_SR, step)
+
+            mel_1 = ema_model.sample_mel(
+                content=ret_content,
+                target_f0=mapped_f0,
+                uv=src_uv,
+                rms=src_rms,
+                hnr=src_hnr,
+                flux=src_flux,
+                speaker_id=tgt_spk,
+                steps=1,
+                cfg_scale=cfg.val_cfg_scale,
+                seed=42,
+            )
+            wav_1 = vocoder(mel_1[..., :vf])[0]
+            exp_logger.log_audio(f"val_vc_1step/{src_name}_to_{tgt_name}", wav_1, BIGVGAN_SR, step)
+
     return metrics
 
 
-def _probe_max_batch_size(
-    *,
-    cfg: TrainConfig,
-    model: nn.Module,
-    disc: nn.Module,
-    extractor: InstrumentFeatureExtractor,
-    perturber: MasculinizingPerturber,
-    mel_loss_fn: AnimeClarityMelLoss,
-    stft_loss_fn: MultiResolutionSTFTLoss,
-    expr_loss_fn: ExpressionPreservationLoss,
-    accelerator: Accelerator,
-    device: torch.device,
-) -> int:
-    """Probe the largest safe batch size under worst-case Stage-2 GAN + Matryoshka VRAM."""
-    if not cfg.auto_batch_size or device.type != "cuda":
-        return cfg.batch_size
-
-    total_bytes = int(torch.cuda.get_device_properties(device).total_memory)
-    budget_bytes = int(total_bytes * cfg.target_vram_fraction)
-
-    base_grid = [cfg.batch_size, 24, 32, 40, 48, 56, 64, 80, 96]
-    candidates = sorted({b for b in base_grid if cfg.batch_size <= b <= cfg.max_batch_size})
-    if not candidates:
-        return cfg.batch_size
-
-    best_bs = cfg.batch_size
-    best_peak_gb = 0.0
-    model.train()
-    disc.train()
-
-    for bs in candidates:
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(device)
-        try:
-            wav_clean = torch.randn(bs, cfg.audio.segment_samples, device=device) * 0.2
-            spk_id = torch.zeros(bs, device=device, dtype=torch.long)
-            is_female = torch.ones(bs, device=device, dtype=torch.long)
-            if bs >= 2:
-                is_female[-1] = 0
-
-            wav_src, shift_st = perturber(wav_clean, is_female=is_female)
-            src_feats = extractor.extract_spectral_and_expression(wav_src)
-            tgt_feats = extractor.extract_spectral_and_expression(wav_clean)
-            yin_aligned = shift_yingram_semitones(src_feats["yingram"], -shift_st, cfg.audio)
-
-            with accelerator.autocast():
-                out_full: ModelOutput = model(
-                    whitened=src_feats["whitened"],
-                    yingram=yin_aligned,
-                    log_mag=src_feats["log_mag"],
-                    target_f0=tgt_feats["f0"],
-                    uv=tgt_feats["uv"],
-                    rms=tgt_feats["rms"],
-                    hnr=tgt_feats["hnr"],
-                    flux=src_feats["flux"],
-                    speaker_id=spk_id,
-                    ssl_feat=None,
-                    target_mel=tgt_feats["mel"],
-                    width_scale=1.0,
-                    pitch_lock=cfg.features.pitch_lock_default,
-                )
-                r_logits, r_fmaps = disc(wav_clean)
-                f_logits, f_fmaps = disc(out_full.wav)
-                loss = (
-                    mel_loss_fn(out_full.wav, wav_clean)
-                    + stft_loss_fn(out_full.wav, wav_clean)
-                    + expr_loss_fn(out_full.wav, wav_clean)
-                    + hinge_disc_loss(r_logits, f_logits)
-                    + hinge_gen_loss(f_logits)
-                    + feature_matching_loss(r_fmaps, f_fmaps)
-                )
-                if out_full.flow_loss is not None:
-                    loss = loss + out_full.flow_loss
-                if cfg.model.use_matryoshka:
-                    out_sub: ModelOutput = model(
-                        whitened=src_feats["whitened"],
-                        yingram=yin_aligned,
-                        log_mag=src_feats["log_mag"],
-                        target_f0=tgt_feats["f0"],
-                        uv=tgt_feats["uv"],
-                        rms=tgt_feats["rms"],
-                        hnr=tgt_feats["hnr"],
-                        flux=src_feats["flux"],
-                        speaker_id=spk_id,
-                        ssl_feat=None,
-                        target_mel=tgt_feats["mel"],
-                        width_scale=0.5,
-                        pitch_lock=cfg.features.pitch_lock_default,
-                        force_drop_ssl=True,
-                        grl_lambda=0.0,
-                    )
-                    loss = loss + mel_loss_fn(out_sub.wav, out_full.wav.detach())
-            accelerator.backward(loss)
-            model.zero_grad(set_to_none=True)
-            disc.zero_grad(set_to_none=True)
-            torch.cuda.synchronize(device)
-            peak = int(torch.cuda.max_memory_allocated(device))
-            peak_gb = peak / 1e9
-            logger.info(
-                "Auto-batch probe B=%d -> peak=%.2f GB / %.2f GB (budget=%.2f GB)",
-                bs,
-                peak_gb,
-                total_bytes / 1e9,
-                budget_bytes / 1e9,
-            )
-            if peak <= budget_bytes:
-                best_bs = bs
-                best_peak_gb = peak_gb
-            else:
-                break
-        except torch.cuda.OutOfMemoryError:
-            logger.info("Auto-batch probe B=%d -> OOM; keeping B=%d", bs, best_bs)
-            model.zero_grad(set_to_none=True)
-            disc.zero_grad(set_to_none=True)
-            torch.cuda.empty_cache()
-            break
-
-    torch.cuda.empty_cache()
-    logger.info(
-        "Auto-batch-size selected B=%d (peak=%.2f GB / %.2f GB)",
-        best_bs,
-        best_peak_gb,
-        total_bytes / 1e9,
-    )
-    return best_bs
-
-
 def train_model(cfg: TrainConfig) -> Path:
-    """Train a single voicepaw2 architecture using Accelerate + TensorBoard/MLflow."""
-    torch.manual_seed(cfg.seed)
+    """Train a Zero-GAN Residual MeanFlow voicepaw2 model."""
     random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+
+    prepare_feature_cache(
+        cfg.data_dir,
+        use_wavlm=cfg.use_wavlm,
+        wavlm_model=cfg.wavlm_model,
+    )
+
+    arch_tag = cfg.arch
+    out_dir = Path(cfg.output_dir) / arch_tag
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     accelerator = Accelerator(mixed_precision=cfg.mixed_precision)
     device = accelerator.device
 
-    train_loader, _val_loader, train_ds, val_ds = build_dataloaders(cfg)
-    cfg.model.num_speakers = max(cfg.model.num_speakers, train_ds.num_speakers)
-
-    model: nn.Module = create_model(cfg.audio, cfg.features, cfg.model)
-    disc = CombinedAudioDiscriminator()
-
-    if cfg.compile_model and hasattr(torch, "compile"):
-        model = cast("nn.Module", torch.compile(model))
-
-    opt_g = torch.optim.AdamW(
-        model.parameters(),
-        lr=cfg.lr_g,
-        betas=(0.8, 0.99),
-        weight_decay=cfg.weight_decay,
-    )
-    opt_d = torch.optim.AdamW(
-        disc.parameters(),
-        lr=cfg.lr_d,
-        betas=(0.8, 0.99),
-        weight_decay=cfg.weight_decay,
-    )
-
-    model, disc, opt_g, opt_d, train_loader = accelerator.prepare(
-        model, disc, opt_g, opt_d, train_loader
-    )
-
-    extractor = InstrumentFeatureExtractor(
-        cfg.audio, whitened_bins=cfg.features.whitened_ceps_bins
-    ).to(device)
-    perturber = MasculinizingPerturber(cfg.audio, cfg.features).to(device)
-    ssl_anchor = OptionalSSLAnchor(
-        model_name=cfg.features.ssl_model_name,
-        sample_rate=cfg.audio.sample_rate,
-        enabled=cfg.features.use_ssl,
-    ).to(device)
-
-    mel_loss_fn = AnimeClarityMelLoss(cfg.audio).to(device)
-    stft_loss_fn = MultiResolutionSTFTLoss().to(device)
-    expr_loss_fn = ExpressionPreservationLoss(cfg.audio.hop_length).to(device)
-
-    # Probe optimal batch size for this GPU & architecture under worst-case Stage-2 VRAM
-    if cfg.auto_batch_size and device.type == "cuda":
-        probed_bs = _probe_max_batch_size(
-            cfg=cfg,
-            model=model,
-            disc=disc,
-            extractor=extractor,
-            perturber=perturber,
-            mel_loss_fn=mel_loss_fn,
-            stft_loss_fn=stft_loss_fn,
-            expr_loss_fn=expr_loss_fn,
-            accelerator=accelerator,
-            device=device,
+    manifest = json.loads((Path(cfg.data_dir) / "manifest.json").read_text(encoding="utf-8"))
+    num_speakers = (
+        max(
+            (int(s.get("speaker_id", s.get("id", 0))) for s in manifest["speakers"]),
+            default=0,
         )
-        if probed_bs != cfg.batch_size:
-            lr_scale = min(1.5, (probed_bs / max(cfg.batch_size, 1)) ** 0.5)
-            cfg.batch_size = probed_bs
-            for pg in opt_g.param_groups:
-                pg["lr"] = cfg.lr_g * lr_scale
-            for pg in opt_d.param_groups:
-                pg["lr"] = cfg.lr_d * lr_scale
-            train_loader, _val_loader, train_ds, val_ds = build_dataloaders(cfg)
-            train_loader = accelerator.prepare(train_loader)
-            logger.info("Rebuilt DataLoader with B=%d (lr_scale=%.2fx)", probed_bs, lr_scale)
+        + 1
+    )
 
-    out_dir = Path(cfg.output_dir) / cfg.model.arch
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if cfg.auto_batch_size and accelerator.is_main_process:
+        cfg.batch_size = _probe_batch_size(cfg=cfg, num_speakers=num_speakers, device=device)
 
-    exp_logger: ExperimentLogger | None = None
+    train_loader, train_ds, val_ds = build_dataloaders(
+        cfg.data_dir,
+        batch_size=cfg.batch_size,
+        num_workers=cfg.num_workers,
+        segment_frames=cfg.segment_frames,
+        female_sample_weight=cfg.female_sample_weight,
+    )
+
+    model = create_model(
+        cfg.arch,
+        num_speakers=num_speakers,
+        model_dim=cfg.model_dim,
+        num_layers=cfg.num_layers,
+        num_heads=cfg.num_heads,
+    )
+    n_params = sum(p.numel() for p in model.parameters())
+    logger.info(
+        "Initialized %s (%.2fM params, optimizer=%s)", arch_tag, n_params / 1e6, cfg.optimizer
+    )
+
+    opt = build_optimizer(
+        model,
+        optimizer_name=cfg.optimizer,
+        muon_lr=cfg.muon_lr,
+        adam_lr=cfg.adam_lr,
+        weight_decay=cfg.weight_decay,
+    )
+
+    model, opt, train_loader = accelerator.prepare(model, opt, train_loader)
+    ema = ModelEMA(accelerator.unwrap_model(model), decay=cfg.ema_decay)
+    ema.shadow.to(device)
+
+    vocoder = BigVGANv2Vocoder(use_pretrained=cfg.use_pretrained_vocoder)
     if accelerator.is_main_process:
-        n_params = _count_params(accelerator.unwrap_model(model))
-        logger.info(
-            "Starting training arch=%s params=%.2fM max_steps=%d device=%s mp=%s",
-            cfg.model.arch,
-            n_params / 1e6,
-            cfg.max_steps,
-            device,
-            cfg.mixed_precision,
-        )
-        exp_logger = ExperimentLogger(
-            log_dir=out_dir,
-            backend=cfg.logger,
-            experiment_name=cfg.experiment_name,
-            run_name=cfg.model.arch,
-            hparams={
-                "arch": cfg.model.arch,
-                "params_m": round(n_params / 1e6, 2),
-                "batch_size": cfg.batch_size,
-                "max_steps": cfg.max_steps,
-                "use_f0": cfg.features.use_f0,
-                "use_ssl": cfg.features.use_ssl,
-                "use_yingram": cfg.features.use_yingram,
-                "causal": cfg.model.causal,
-            },
-        )
-
-    female_ids_tensor = (
-        torch.tensor(train_ds.female_speaker_ids, device=device, dtype=torch.long)
-        if train_ds.female_speaker_ids
-        else None
-    )
-    female_meta = {
-        fid: (
-            float(train_ds.speakers[fid]["f0_log_mean"]),
-            float(train_ds.speakers[fid]["f0_log_std"]),
-        )
-        for fid in train_ds.female_speaker_ids
-    }
-
-    step = 0
-    best_mel = float("inf")
-    last_ckpt = out_dir / "checkpoints" / "latest.safetensors"
+        vocoder.load(device)
 
     hf_syncer: HFCheckpointSyncer | None = None
     if cfg.hf_repo and accelerator.is_main_process:
         hf_syncer = HFCheckpointSyncer(
             repo_id=cfg.hf_repo,
-            arch=cfg.model.arch,
+            arch=arch_tag,
             out_dir=out_dir,
             private=cfg.hf_private,
         )
         if cfg.resume:
-            pull_arch_from_hf(repo_id=cfg.hf_repo, arch=cfg.model.arch, out_dir=out_dir)
+            pull_arch_from_hf(repo_id=cfg.hf_repo, arch=arch_tag, out_dir=out_dir)
+
+    exp_logger = (
+        ExperimentLogger(
+            log_dir=out_dir,
+            backend=cfg.logger,
+            experiment_name=cfg.experiment_name,
+            run_name=arch_tag,
+            hparams={
+                "arch": arch_tag,
+                "params_m": round(n_params / 1e6, 2),
+                "batch_size": cfg.batch_size,
+                "optimizer": cfg.optimizer,
+                "max_steps": cfg.max_steps,
+            },
+        )
+        if accelerator.is_main_process
+        else None
+    )
+
+    step = 0
+    best_mel = float("inf")
+    last_ckpt = out_dir / "checkpoints" / "latest.safetensors"
 
     if cfg.resume:
-        resumed_step, resumed_best, _was_done = _try_resume_training_state(
+        step, best_mel, _ = _try_resume(
             out_dir=out_dir,
             model=accelerator.unwrap_model(model),
-            disc=accelerator.unwrap_model(disc),
-            opt_g=opt_g,
-            opt_d=opt_d,
+            ema=ema,
+            opt=opt,
             device=device,
         )
-        step = resumed_step
-        best_mel = resumed_best
         if step >= cfg.max_steps:
-            logger.info(
-                "Architecture %s already reached step %d/%d; skipping.",
-                cfg.model.arch,
-                step,
-                cfg.max_steps,
-            )
+            logger.info("%s already reached step %d/%d; skipping.", arch_tag, step, cfg.max_steps)
             if exp_logger is not None:
                 exp_logger.close()
             return last_ckpt
@@ -559,13 +470,11 @@ def train_model(cfg: TrainConfig) -> Path:
     pbar = tqdm(
         total=cfg.max_steps,
         initial=step,
-        desc=f"train[{cfg.model.arch}]",
+        desc=f"train[{arch_tag}]",
         disable=not accelerator.is_main_process,
     )
-
     data_iter = iter(train_loader)
     model.train()
-    disc.train()
 
     while step < cfg.max_steps:
         try:
@@ -574,206 +483,56 @@ def train_model(cfg: TrainConfig) -> Path:
             data_iter = iter(train_loader)
             batch = next(data_iter)
 
-        wav_clean: Tensor = batch["wav"].to(device, non_blocking=True)
-        speaker_id: Tensor = batch["speaker_id"].to(device, non_blocking=True)
-        is_female: Tensor = batch["is_female"].to(device, non_blocking=True)
-        f0_log_mean: Tensor = batch["f0_log_mean"].to(device, non_blocking=True)
-        f0_log_std: Tensor = batch["f0_log_std"].to(device, non_blocking=True)
-
-        src_feats, tgt_feats, ssl_feat = _prepare_batch_inputs(
-            wav_clean=wav_clean,
-            is_female=is_female,
-            perturber=perturber,
-            extractor=extractor,
-            ssl_anchor=ssl_anchor,
-            cfg=cfg,
+        lr_mult = update_cosine_lr(
+            opt,
+            step=step,
+            max_steps=cfg.max_steps,
+            warmup_steps=cfg.warmup_steps,
         )
+        mel = batch["mel"].to(device, non_blocking=True)
+        content = batch["content"].to(device, non_blocking=True)
+        f0 = batch["f0"].to(device, non_blocking=True)
+        uv = batch["uv"].to(device, non_blocking=True)
+        rms = batch["rms"].to(device, non_blocking=True)
+        hnr = batch["hnr"].to(device, non_blocking=True)
+        flux = batch["flux"].to(device, non_blocking=True)
+        spk = batch["speaker_id"].to(device, non_blocking=True)
 
-        # Ramp GRL strength smoothly over first 5000 steps
-        grl_progress = min(1.0, step / 5000.0)
-        grl_lam = cfg.model.grl_lambda * grl_progress
-        use_gan = step >= cfg.gan_start_step
-
-        # -------- Generator forward (full width 1.0x) --------
+        opt.zero_grad(set_to_none=True)
         with accelerator.autocast():
-            out_full: ModelOutput = model(
-                whitened=src_feats["whitened"],
-                yingram=src_feats["yingram_aligned"],
-                log_mag=src_feats["log_mag"],
-                target_f0=tgt_feats["f0"],
-                uv=tgt_feats["uv"],
-                rms=tgt_feats["rms"],
-                hnr=tgt_feats["hnr"],
-                flux=src_feats["flux"],
-                speaker_id=speaker_id,
-                ssl_feat=ssl_feat,
-                target_mel=tgt_feats["mel"],
-                width_scale=1.0,
-                pitch_lock=cfg.features.pitch_lock_default,
-                grl_lambda=grl_lam,
+            losses = model.compute_loss(
+                mel_gt=mel,
+                content=content,
+                target_f0=f0,
+                uv=uv,
+                rms=rms,
+                hnr=hnr,
+                flux=flux,
+                speaker_id=spk,
+                ema_model=ema.shadow if step >= 200 else None,
             )
 
-        # -------- Optional Discriminator step (Stage 2: Real-Only targets) --------
-        loss_d_val = 0.0
-        if use_gan:
-            opt_d.zero_grad(set_to_none=True)
-            with accelerator.autocast():
-                real_logits, _ = disc(wav_clean)
-                fake_logits, _ = disc(out_full.wav.detach())
-                loss_d = hinge_disc_loss(real_logits, fake_logits)
-            accelerator.backward(loss_d)
-            accelerator.clip_grad_norm_(disc.parameters(), cfg.grad_clip)
-            opt_d.step()
-            loss_d_val = float(loss_d.item())
-
-        # -------- Generator Loss & Update --------
-        opt_g.zero_grad(set_to_none=True)
-        with accelerator.autocast():
-            loss_mel = mel_loss_fn(out_full.wav, wav_clean)
-            loss_stft = stft_loss_fn(out_full.wav, wav_clean)
-            loss_expr = expr_loss_fn(out_full.wav, wav_clean)
-            loss_g = (
-                cfg.mel_loss_weight * loss_mel
-                + cfg.stft_loss_weight * loss_stft
-                + cfg.expr_loss_weight * loss_expr
-            )
-
-            # Flow matching / MeanFlow auxiliary loss (for FlowInstrument)
-            loss_flow_val = 0.0
-            if out_full.flow_loss is not None:
-                loss_g = loss_g + 10.0 * out_full.flow_loss
-                loss_flow_val = float(out_full.flow_loss.item())
-
-            # Direct formant-warp guidance (for DualStreamFormantNet)
-            if out_full.warped_log_mag is not None:
-                loss_g = loss_g + 2.0 * F.l1_loss(
-                    out_full.warped_log_mag.float(), tgt_feats["log_mag"].float()
-                )
-
-            # GRL Gender & Speaker Anti-Manliness Loss
-            loss_grl_val = 0.0
-            if (
-                out_full.adv_speaker_logits is not None
-                and out_full.adv_gender_logits is not None
-                and cfg.grl_loss_weight > 0.0
-            ):
-                loss_spk = F.cross_entropy(out_full.adv_speaker_logits.float(), speaker_id)
-                loss_gen = F.cross_entropy(out_full.adv_gender_logits.float(), is_female)
-                loss_grl = loss_spk + 2.0 * loss_gen
-                loss_g = loss_g + cfg.grl_loss_weight * loss_grl
-                loss_grl_val = float(loss_grl.item())
-
-            # Matryoshka Elastic Sub-Width + SSL-OFF In-Place Self-Distillation
-            loss_distill_val = 0.0
-            if cfg.model.use_matryoshka and len(cfg.model.matryoshka_scales) > 1:
-                sub_scales = [s for s in cfg.model.matryoshka_scales if s < 0.999]
-                if sub_scales and step % 2 == 0:
-                    sub_scale = random.choice(sub_scales)
-                    out_sub: ModelOutput = model(
-                        whitened=src_feats["whitened"],
-                        yingram=src_feats["yingram_aligned"],
-                        log_mag=src_feats["log_mag"],
-                        target_f0=tgt_feats["f0"],
-                        uv=tgt_feats["uv"],
-                        rms=tgt_feats["rms"],
-                        hnr=tgt_feats["hnr"],
-                        flux=src_feats["flux"],
-                        speaker_id=speaker_id,
-                        ssl_feat=None,  # Student learns to match SSL-ON teacher without SSL!
-                        target_mel=tgt_feats["mel"],
-                        width_scale=sub_scale,
-                        pitch_lock=cfg.features.pitch_lock_default,
-                        force_drop_ssl=True,
-                        grl_lambda=0.0,
-                    )
-                    loss_distill = mel_loss_fn(
-                        out_sub.wav, out_full.wav.detach()
-                    ) + 0.5 * F.l1_loss(out_sub.log_mag.float(), out_full.log_mag.detach().float())
-                    loss_g = loss_g + cfg.distill_loss_weight * loss_distill
-                    loss_distill_val = float(loss_distill.item())
-
-            # Stage-2 GAN + Feature Matching + Cross-Gender Male->Cute-Anime Adversarial Realism
-            loss_adv_val = 0.0
-            if use_gan:
-                with torch.no_grad():
-                    _, real_fmaps = disc(wav_clean)
-                fake_logits_g, fake_fmaps_g = disc(out_full.wav)
-                loss_adv = hinge_gen_loss(fake_logits_g)
-                loss_fm = feature_matching_loss(real_fmaps, fake_fmaps_g)
-                loss_g = loss_g + cfg.adv_loss_weight * loss_adv + cfg.fm_loss_weight * loss_fm
-                loss_adv_val = float(loss_adv.item())
-
-                # Cross-gender real deep-male -> cute-anime pass every 4 steps
-                if (
-                    cfg.cross_gender_adv_weight > 0.0
-                    and female_ids_tensor is not None
-                    and step % 4 == 0
-                ):
-                    male_mask = is_female == 0
-                    if bool(male_mask.any()):
-                        m_idx = torch.nonzero(male_mask, as_tuple=False).squeeze(-1)[:4]
-                        tgt_idx = female_ids_tensor[
-                            torch.randint(0, len(female_ids_tensor), (len(m_idx),), device=device)
-                        ]
-                        t_mu = torch.tensor(
-                            [female_meta[int(i)][0] for i in tgt_idx], device=device
-                        )
-                        t_sd = torch.tensor(
-                            [female_meta[int(i)][1] for i in tgt_idx], device=device
-                        )
-                        mapped_f0, shift_st = map_pitch_to_target(
-                            f0=tgt_feats["f0"][m_idx],
-                            uv=tgt_feats["uv"][m_idx],
-                            src_log_mean=f0_log_mean[m_idx],
-                            src_log_std=f0_log_std[m_idx],
-                            tgt_log_mean=t_mu,
-                            tgt_log_std=t_sd,
-                            f0_min=cfg.audio.f0_min,
-                            f0_max=cfg.audio.f0_max,
-                        )
-                        shifted_yin = shift_yingram_semitones(
-                            tgt_feats["yingram"][m_idx], shift_st, cfg.audio
-                        )
-                        out_cg: ModelOutput = model(
-                            whitened=tgt_feats["whitened"][m_idx],
-                            yingram=shifted_yin,
-                            log_mag=tgt_feats["log_mag"][m_idx],
-                            target_f0=mapped_f0,
-                            uv=tgt_feats["uv"][m_idx],
-                            rms=tgt_feats["rms"][m_idx],
-                            hnr=tgt_feats["hnr"][m_idx],
-                            flux=tgt_feats["flux"][m_idx],
-                            speaker_id=tgt_idx,
-                            ssl_feat=ssl_feat[m_idx] if ssl_feat is not None else None,
-                            width_scale=1.0,
-                            pitch_lock=cfg.features.pitch_lock_default,
-                            grl_lambda=0.0,
-                        )
-                        cg_logits, _ = disc(out_cg.wav)
-                        loss_cg_adv = hinge_gen_loss(cg_logits)
-                        loss_cg_expr = expr_loss_fn(out_cg.wav, wav_clean[m_idx])
-                        loss_g = loss_g + cfg.cross_gender_adv_weight * (loss_cg_adv + loss_cg_expr)
-
-        accelerator.backward(loss_g)
+        accelerator.backward(losses.total)
         accelerator.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-        opt_g.step()
+        opt.step()
 
         step += 1
+        ema.update(accelerator.unwrap_model(model), step)
         pbar.update(1)
 
         if step % cfg.log_every == 0 or step == 1:
             metrics = {
-                "train/loss_g": float(loss_g.item()),
-                "train/mel": float(loss_mel.item()),
-                "train/stft": float(loss_stft.item()),
-                "train/expr": float(loss_expr.item()),
-                "train/grl": loss_grl_val,
-                "train/distill": loss_distill_val,
-                "train/flow": loss_flow_val,
-                "train/adv_g": loss_adv_val,
-                "train/adv_d": loss_d_val,
+                "train/total": float(losses.total.item()),
+                "train/base_mel": float(losses.base_l1.item()),
+                "train/flow": float(losses.flow_l1.item()),
+                "train/shortcut": float(losses.shortcut_l1.item()),
+                "train/lr_mult": lr_mult,
             }
-            pbar.set_postfix(mel=f"{metrics['train/mel']:.3f}", stft=f"{metrics['train/stft']:.3f}")
+            pbar.set_postfix(
+                base=f"{metrics['train/base_mel']:.3f}",
+                flow=f"{metrics['train/flow']:.3f}",
+                sc=f"{metrics['train/shortcut']:.3f}",
+            )
             if exp_logger is not None:
                 exp_logger.log_scalars(metrics, step)
 
@@ -782,36 +541,31 @@ def train_model(cfg: TrainConfig) -> Path:
             and accelerator.is_main_process
             and exp_logger is not None
         ):
-            val_metrics = _run_validation(
-                model=accelerator.unwrap_model(model),
+            val_m = _run_validation(
+                ema_model=ema.shadow,
                 val_ds=val_ds,
-                extractor=extractor,
-                ssl_anchor=ssl_anchor,
-                mel_loss_fn=mel_loss_fn,
-                stft_loss_fn=stft_loss_fn,
+                vocoder=vocoder,
                 cfg=cfg,
                 exp_logger=exp_logger,
                 device=device,
                 step=step,
             )
-            if val_metrics["val/mel_l1"] < best_mel:
-                best_mel = val_metrics["val/mel_l1"]
-                _save_checkpoint(
-                    accelerator.unwrap_model(model), cfg, train_ds.speakers, out_dir, "best"
-                )
+            if val_m["val/mel_l1_4step"] < best_mel:
+                best_mel = val_m["val/mel_l1_4step"]
+                _save_checkpoint(ema.shadow, cfg, train_ds.speakers, out_dir, "best")
 
         if (step % cfg.save_every == 0 or step == cfg.max_steps) and accelerator.is_main_process:
             last_ckpt = _save_checkpoint(
                 accelerator.unwrap_model(model), cfg, train_ds.speakers, out_dir, "latest"
             )
-            _save_training_state(
+            _save_checkpoint(ema.shadow, cfg, train_ds.speakers, out_dir, "latest_ema")
+            _save_state(
                 out_dir=out_dir,
                 step=step,
                 best_mel=best_mel,
                 done=step >= cfg.max_steps,
-                disc=accelerator.unwrap_model(disc),
-                opt_g=opt_g,
-                opt_d=opt_d,
+                ema=ema,
+                opt=opt,
             )
             if hf_syncer is not None:
                 if step >= cfg.max_steps:
@@ -820,7 +574,7 @@ def train_model(cfg: TrainConfig) -> Path:
                     hf_syncer.push_async(step)
 
     pbar.close()
-    if hf_syncer is not None and step > 0 and step < cfg.max_steps:
+    if hf_syncer is not None and 0 < step < cfg.max_steps:
         hf_syncer.flush(step)
     if exp_logger is not None:
         exp_logger.close()
@@ -836,14 +590,135 @@ def run_arena(
     results: dict[str, Path] = {}
     for arch in archs:
         cfg = copy.deepcopy(base_cfg)
-        cfg.model.arch = arch
+        cfg.arch = arch
         if steps_per_arch is not None:
             cfg.max_steps = steps_per_arch
-        logger.info("=== Arena: training paradigm '%s' (%d steps) ===", arch, cfg.max_steps)
-        ckpt = train_model(cfg)
-        results[arch] = ckpt
-    summary = {k: str(v) for k, v in results.items()}
+        logger.info("=== Arena: training '%s' (%d steps) ===", arch, cfg.max_steps)
+        results[arch] = train_model(cfg)
     summary_path = Path(base_cfg.output_dir) / "arena_summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary_path.write_text(
+        json.dumps({k: str(v) for k, v in results.items()}, indent=2), encoding="utf-8"
+    )
     return results
+
+
+class VoiceConverter:
+    """High-level inference converter for Zero-GAN Residual MeanFlow + BigVGAN-v2 checkpoints."""
+
+    def __init__(
+        self,
+        checkpoint_path: str | Path,
+        *,
+        speaker_banks_path: str | Path | None = None,
+        device: str | None = None,
+        use_pretrained_vocoder: bool = True,
+        use_wavlm: bool = True,
+    ) -> None:
+        """Load safetensors checkpoint, metadata, WavLM encoder, and frozen BigVGAN-v2."""
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        ckpt = Path(checkpoint_path)
+        meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
+        cfg_d = meta["config"]
+        self.speakers: list[dict[str, Any]] = meta["speakers"]
+        self.speaker_by_name = {s["name"].lower(): s for s in self.speakers}
+
+        self.model = create_model(
+            cfg_d["arch"],
+            num_speakers=max(
+                (int(s.get("speaker_id", s.get("id", 0))) for s in self.speakers),
+                default=0,
+            )
+            + 1,
+            model_dim=int(cfg_d.get("model_dim", 384)),
+            num_layers=int(cfg_d.get("num_layers", 8)),
+            num_heads=int(cfg_d.get("num_heads", 8)),
+        )
+        self.model.load_state_dict(load_file(str(ckpt), device="cpu"), strict=True)
+        self.model.eval().to(self.device)
+
+        self.mel_ext = BigVGANMelSpectrogram().to(self.device)
+        self.wavlm = WavLMContentExtractor(use_pretrained=use_wavlm).to(self.device)
+        self.wavlm.load(self.device)
+        self.vocoder = BigVGANv2Vocoder(use_pretrained=use_pretrained_vocoder)
+        self.vocoder.load(self.device)
+
+        self.speaker_banks: dict[int, Tensor] = {}
+        if speaker_banks_path is not None and Path(speaker_banks_path).exists():
+            self.speaker_banks = torch.load(
+                speaker_banks_path, map_location="cpu", weights_only=False
+            )
+
+    @torch.no_grad()
+    def convert_file(
+        self,
+        input_wav: str | Path,
+        output_wav: str | Path,
+        *,
+        target_speaker: str = "Nahida",
+        steps: int = 4,
+        cfg_scale: float = 1.75,
+        index_rate: float = 0.45,
+        pitch_shift: float | None = None,
+    ) -> Path:
+        """Convert an audio file into ``target_speaker`` anime voice using 1..N MeanFlow steps."""
+        tgt = self.speaker_by_name.get(target_speaker.lower(), self.speakers[0])
+        tgt_id = int(tgt.get("speaker_id", tgt.get("id", 0)))
+
+        audio, sr = sf.read(input_wav, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=-1)
+        if sr != BIGVGAN_SR:
+            g = math.gcd(sr, BIGVGAN_SR)
+            audio = resample_poly(audio, BIGVGAN_SR // g, sr // g).astype(np.float32)
+
+        wav_t = torch.from_numpy(audio).unsqueeze(0).to(self.device)
+        feats = extract_prosody_93hz(wav_t, mel_extractor=self.mel_ext)
+        n_frames = feats["mel"].shape[-1]
+        content = self.wavlm(wav_t, target_frames=n_frames, mel_fallback=feats["mel"])
+
+        tgt_bank = self.speaker_banks.get(tgt_id)
+        if tgt_bank is not None and index_rate > 0.0:
+            content = knn_replace_content(content, tgt_bank, index_rate=index_rate)
+
+        f0 = feats["f0"]
+        uv = feats["uv"]
+        if pitch_shift is not None:
+            mapped_f0 = torch.where(
+                uv > 0.5, f0 * (2.0 ** (pitch_shift / 12.0)), torch.zeros_like(f0)
+            )
+        else:
+            voiced = f0[uv > 0.5]
+            if voiced.numel() > 4:
+                log_v = torch.log(voiced.clamp_min(40.0))
+                src_mu = log_v.mean().unsqueeze(0)
+                src_sd = log_v.std().clamp_min(0.1).unsqueeze(0)
+            else:
+                src_mu = torch.tensor([math.log(120.0)], device=self.device)
+                src_sd = torch.tensor([0.22], device=self.device)
+            mapped_f0, _ = map_pitch_to_target(
+                f0=f0,
+                uv=uv,
+                src_log_mean=src_mu,
+                src_log_std=src_sd,
+                tgt_log_mean=torch.tensor([float(tgt["f0_log_mean"])], device=self.device),
+                tgt_log_std=torch.tensor([float(tgt["f0_log_std"])], device=self.device),
+            )
+
+        mel_out = self.model.sample_mel(
+            content=content,
+            target_f0=mapped_f0,
+            uv=uv,
+            rms=feats["rms"],
+            hnr=feats["hnr"],
+            flux=feats["flux"],
+            speaker_id=torch.tensor([tgt_id], dtype=torch.long, device=self.device),
+            steps=steps,
+            cfg_scale=cfg_scale,
+            seed=42,
+        )
+        out_wav = self.vocoder(mel_out)[0].cpu().numpy()
+        out_path = Path(output_wav)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(out_path, out_wav, BIGVGAN_SR)
+        return out_path

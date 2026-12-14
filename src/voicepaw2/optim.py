@@ -162,7 +162,7 @@ class CautiousMuonAdamW(torch.optim.Optimizer):
         return loss
 
 
-def build_v2_optimizer(
+def build_optimizer(
     model: nn.Module,
     *,
     optimizer_name: str = "muon",

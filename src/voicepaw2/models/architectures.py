@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -38,8 +38,10 @@ from .blocks import (
     SwiGLUFFN,
 )
 
-V2ArchName = Literal["deltanet_meanflow", "rwkv7_resflow", "convnext_snake_cfm"]
-ALL_V2_ARCHS: tuple[V2ArchName, ...] = (
+if TYPE_CHECKING:
+    from voicepaw2.config import ArchName
+
+ALL_ARCHS: tuple[ArchName, ...] = (
     "deltanet_meanflow",
     "rwkv7_resflow",
     "convnext_snake_cfm",
@@ -67,7 +69,7 @@ class SinusoidalScalarEmbedding(nn.Module):
         return self.fc2(F.silu(self.fc1(emb)))
 
 
-class ConditionEncoderV2(nn.Module):
+class ConditionEncoder(nn.Module):
     """Zero-timbre-leakage Content + Prosody + Register-Aware Anime Speaker Conditioner.
 
     - Utterance-level Channel InstanceNorm + 64-dim Tanh bottleneck strips static male
@@ -287,7 +289,7 @@ class ConvNeXtSnakeUNetBackbone(nn.Module):
 
 
 @dataclass
-class V2TrainLoss:
+class TrainLoss:
     """Structured loss breakdown returned by ``ResidualMeanFlowVC.compute_loss``."""
 
     total: Tensor
@@ -309,7 +311,7 @@ class ResidualMeanFlowVC(nn.Module):
 
     def __init__(
         self,
-        arch: V2ArchName,
+        arch: ArchName,
         num_speakers: int,
         *,
         model_dim: int = 384,
@@ -317,11 +319,11 @@ class ResidualMeanFlowVC(nn.Module):
         num_heads: int = 8,
         content_dim: int = WAVLM_DIM,
     ) -> None:
-        """Build selected 2026 backbone + ConditionEncoderV2 + Shortcut MeanFlow heads."""
+        """Build selected backbone + ConditionEncoder + Shortcut MeanFlow heads."""
         super().__init__()
         self.arch = arch
         self.model_dim = model_dim
-        self.cond_enc = ConditionEncoderV2(
+        self.cond_enc = ConditionEncoder(
             num_speakers=num_speakers,
             model_dim=model_dim,
             content_in_dim=content_dim,
@@ -339,7 +341,7 @@ class ResidualMeanFlowVC(nn.Module):
         elif arch == "convnext_snake_cfm":
             self.backbone = ConvNeXtSnakeUNetBackbone(model_dim, num_layers)
         else:
-            msg = f"Unknown v2 architecture: {arch}"
+            msg = f"Unknown architecture: {arch}"
             raise ValueError(msg)
 
         self.out_proj = nn.Linear(model_dim, BIGVGAN_N_MELS)
@@ -381,7 +383,7 @@ class ResidualMeanFlowVC(nn.Module):
         speaker_id: Tensor,
         ema_model: ResidualMeanFlowVC | None = None,
         shortcut_frac: float = 0.25,
-    ) -> V2TrainLoss:
+    ) -> TrainLoss:
         """Compute pure Zero-GAN Residual Shortcut / MeanFlow training loss."""
         bsz = mel_gt.shape[0]
         device = mel_gt.device
@@ -474,7 +476,7 @@ class ResidualMeanFlowVC(nn.Module):
             ).mean()
 
         total = 1.5 * base_l1 + flow_l1 + 0.5 * shortcut_l1
-        return V2TrainLoss(
+        return TrainLoss(
             total=total,
             base_l1=base_l1,
             flow_l1=flow_l1,

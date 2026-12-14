@@ -1,47 +1,48 @@
-"""Model registry and factory for voicepaw2's three distinct VC paradigms."""
+"""Zero-GAN Residual MeanFlow architectures for voicepaw2."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .common import ModelOutput
-from .dual_formant import DualStreamFormantModel
-from .flow_instrument import FlowInstrumentModel
-from .harmonic_instrument import HarmonicInstrumentModel
+from .architectures import (
+    ALL_ARCHS,
+    ConditionEncoder,
+    ConvNeXtSnakeUNetBackbone,
+    DeltaNetHybridBackbone,
+    ResidualMeanFlowVC,
+    RWKV7Backbone,
+    TrainLoss,
+)
 
 if TYPE_CHECKING:
-    from torch import nn
-
-    from voicepaw2.config import ArchName, AudioConfig, FeatureConfig, ModelConfig
-
-ALL_ARCHS: tuple[ArchName, ...] = (
-    "harmonic_instrument",
-    "flow_instrument",
-    "dual_formant",
-)
+    from voicepaw2.config import ArchName
 
 
 def create_model(
-    audio_cfg: AudioConfig,
-    feat_cfg: FeatureConfig,
-    model_cfg: ModelConfig,
-) -> nn.Module:
-    """Instantiate one of the three voicepaw2 architectures from config."""
-    if model_cfg.arch == "harmonic_instrument":
-        return HarmonicInstrumentModel(audio_cfg, feat_cfg, model_cfg)
-    if model_cfg.arch == "flow_instrument":
-        return FlowInstrumentModel(audio_cfg, feat_cfg, model_cfg)
-    if model_cfg.arch == "dual_formant":
-        return DualStreamFormantModel(audio_cfg, feat_cfg, model_cfg)
-    msg = f"Unknown architecture: {model_cfg.arch}"
-    raise ValueError(msg)
+    arch: ArchName,
+    num_speakers: int,
+    *,
+    model_dim: int = 384,
+    num_layers: int = 8,
+    num_heads: int = 8,
+) -> ResidualMeanFlowVC:
+    """Instantiate one of the Zero-GAN Residual MeanFlow architectures."""
+    return ResidualMeanFlowVC(
+        arch=arch,
+        num_speakers=num_speakers,
+        model_dim=model_dim,
+        num_layers=num_layers,
+        num_heads=num_heads,
+    )
 
 
 __all__ = [
     "ALL_ARCHS",
-    "DualStreamFormantModel",
-    "FlowInstrumentModel",
-    "HarmonicInstrumentModel",
-    "ModelOutput",
+    "ConditionEncoder",
+    "ConvNeXtSnakeUNetBackbone",
+    "DeltaNetHybridBackbone",
+    "RWKV7Backbone",
+    "ResidualMeanFlowVC",
+    "TrainLoss",
     "create_model",
 ]

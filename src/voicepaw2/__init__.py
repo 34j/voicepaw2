@@ -1,19 +1,19 @@
-"""voicepaw2: Musical-instrument Japanese voice conversion."""
+"""voicepaw2: Realtime musical-instrument Japanese voice conversion."""
 
-from .config import AudioConfig, FeatureConfig, ModelConfig, TrainConfig
-from .inference import VoiceConverter, export_onnx
+from .config import ArchName, AudioConfig, TrainConfig
 from .models import ALL_ARCHS, create_model
+from .trainer import VoiceConverter, run_arena, train_model
 
 __version__ = "0.0.0"
 
 __all__ = [
     "ALL_ARCHS",
+    "ArchName",
     "AudioConfig",
-    "FeatureConfig",
-    "ModelConfig",
     "TrainConfig",
     "VoiceConverter",
     "__version__",
     "create_model",
-    "export_onnx",
+    "run_arena",
+    "train_model",
 ]
