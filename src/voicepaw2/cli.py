@@ -61,8 +61,11 @@ def cache(
     f0_backend: F0Backend = "swiftf0",
     use_pretrained_content: bool = True,
     cache_formant_aug: bool = True,
+    hf_cache_repo: str | None = None,
+    hf_cache_key: str | None = None,
+    hf_private: bool = True,
 ) -> None:
-    """Pre-extract BigVGAN mel, speech content (+ formant aug), SwiftF0/YIN & speaker profiles."""
+    """Pre-extract (or pull from HF Hub) BigVGAN mel, speech content, SwiftF0/YIN & profiles."""
     _configure_logging()
     cache_dir = prepare_feature_cache(
         data_dir,
@@ -70,6 +73,9 @@ def cache(
         content_model=content_model,
         f0_backend=f0_backend,
         cache_formant_aug=cache_formant_aug,
+        hf_cache_repo=hf_cache_repo,
+        hf_cache_key=hf_cache_key,
+        hf_private=hf_private,
     )
     print(f"Prepared feature cache: {cache_dir}")
 
@@ -106,7 +112,10 @@ def train(
     resume: bool = True,
     hf_repo: str | None = None,
     hf_subdir: str | None = None,
+    hf_cache_repo: str | None = None,
+    hf_cache_key: str | None = None,
     hf_private: bool = True,
+    ram_cache: Literal["auto", "on", "off"] = "auto",
 ) -> None:
     """Train a 2026 Zero-GAN Improved MeanFlow + BigVGAN-v2 model."""
     _configure_logging()
@@ -141,7 +150,10 @@ def train(
         resume=resume,
         hf_repo=hf_repo,
         hf_subdir=hf_subdir,
+        hf_cache_repo=hf_cache_repo,
+        hf_cache_key=hf_cache_key,
         hf_private=hf_private,
+        ram_cache=ram_cache,
     )
     ckpt = train_model(cfg)
     print(f"Saved checkpoint: {ckpt}")
@@ -166,7 +178,10 @@ def arena(
     resume: bool = True,
     hf_repo: str | None = None,
     hf_subdir: str | None = None,
+    hf_cache_repo: str | None = None,
+    hf_cache_key: str | None = None,
     hf_private: bool = True,
+    ram_cache: Literal["auto", "on", "off"] = "auto",
 ) -> None:
     """Train and compare all 3 distinct 2026 architectures side-by-side."""
     _configure_logging()
@@ -188,7 +203,10 @@ def arena(
         resume=resume,
         hf_repo=hf_repo,
         hf_subdir=hf_subdir,
+        hf_cache_repo=hf_cache_repo,
+        hf_cache_key=hf_cache_key,
         hf_private=hf_private,
+        ram_cache=ram_cache,
     )
     results = run_arena(base_cfg, archs=ALL_ARCHS, steps_per_arch=steps_per_arch)
     for name, path in results.items():

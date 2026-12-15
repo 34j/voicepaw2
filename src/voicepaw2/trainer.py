@@ -391,6 +391,7 @@ def train_model(cfg: TrainConfig) -> Path:
     """Train a 2026 Zero-GAN Improved MeanFlow voicepaw2 model."""
     random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
+    torch.set_float32_matmul_precision("high")
 
     cache_dir = prepare_feature_cache(
         cfg.data_dir,
@@ -398,6 +399,9 @@ def train_model(cfg: TrainConfig) -> Path:
         content_model=cfg.content_model,
         f0_backend=cfg.f0_backend,
         cache_formant_aug=cfg.formant_aug_prob > 0.0,
+        hf_cache_repo=cfg.hf_cache_repo,
+        hf_cache_key=cfg.hf_cache_key,
+        hf_private=cfg.hf_private,
     )
     cache_meta = json.loads((cache_dir / "cache_meta.json").read_text(encoding="utf-8"))
     cfg.content_dim = int(cache_meta.get("content_dim", cfg.content_dim))
@@ -431,6 +435,7 @@ def train_model(cfg: TrainConfig) -> Path:
         segment_frames=cfg.segment_frames,
         female_sample_weight=cfg.female_sample_weight,
         formant_aug_prob=cfg.formant_aug_prob,
+        ram_cache=cfg.ram_cache,
     )
 
     model = create_model(

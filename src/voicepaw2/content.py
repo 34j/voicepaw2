@@ -18,7 +18,7 @@ import math
 import random
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import soundfile as sf
@@ -36,6 +36,7 @@ from .dsp import (
     SwiftF0Extractor,
     perturb_formant_pitch_wav,
 )
+from .hf_sync import pull_feature_cache_from_hf, push_feature_cache_to_hf
 from .vocoder import BIGVGAN_HOP, BIGVGAN_N_FFT, BIGVGAN_SR, BIGVGAN_WIN, BigVGANMelSpectrogram
 
 logger = logging.getLogger(__name__)
@@ -474,6 +475,52 @@ def calibrate_source_profile(
     )
 
 
+def _available_ram_bytes() -> int:
+    """Return available Linux system RAM in bytes via ``/proc/meminfo`` (0 if unavailable)."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.exists():
+        return 0
+    try:
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return 0
+    return 0
+
+
+def _local_cache_complete(
+    *,
+    manifest_path: Path,
+    cache_dir: Path,
+    use_pretrained: bool,
+    content_model: str,
+    f0_backend: F0Backend,
+) -> dict[str, Any] | None:
+    """Return parsed ``cache_meta.json`` if local manifest & feature cache are complete."""
+    meta_p = cache_dir / "cache_meta.json"
+    required = (
+        manifest_path,
+        meta_p,
+        cache_dir / "speaker_banks.pt",
+        cache_dir / "speaker_profiles.pt",
+        cache_dir / "mel_channel_std.pt",
+    )
+    if not all(p.exists() for p in required):
+        return None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    _, items = _parse_manifest(manifest)
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    if (
+        meta.get("use_pretrained") == use_pretrained
+        and meta.get("content_model") == content_model
+        and meta.get("f0_backend") == f0_backend
+        and meta.get("num_items") == len(items)
+    ):
+        return meta
+    return None
+
+
 def prepare_feature_cache(
     data_dir: str | Path,
     *,
@@ -483,46 +530,75 @@ def prepare_feature_cache(
     cache_formant_aug: bool = True,
     bank_size_per_speaker: int = 2048,
     device: str | None = None,
+    hf_cache_repo: str | None = None,
+    hf_cache_key: str | None = None,
+    hf_private: bool = True,
 ) -> Path:
-    """Pre-extract BigVGAN mel, content + formant-perturbed content, SwiftF0/YIN & stats."""
+    """Pre-extract BigVGAN mel, content + formant-perturbed content, SwiftF0/YIN & stats.
+
+    When ``hf_cache_repo`` is set, pulls pre-extracted tar shards directly from HF Hub
+    (skipping Genshin downloads, HuBERT inference, and SwiftF0 entirely!) and auto-publishes
+    newly built caches so no future VM ever repeats feature extraction.
+    """
     root = Path(data_dir)
     manifest_path = root / "manifest.json"
+    cache_dir = content_cache_subdir(
+        root, content_model, use_pretrained=use_pretrained, f0_backend=f0_backend
+    )
+    resolved_key = hf_cache_key or f"{root.name}__{cache_dir.name}"
+
+    existing_meta = _local_cache_complete(
+        manifest_path=manifest_path,
+        cache_dir=cache_dir,
+        use_pretrained=use_pretrained,
+        content_model=content_model,
+        f0_backend=f0_backend,
+    )
+    if existing_meta is not None:
+        logger.info(
+            "Reusing existing feature cache in %s (%d clips, dim=%s, f0=%s)",
+            cache_dir,
+            existing_meta["num_items"],
+            existing_meta.get("content_dim"),
+            f0_backend,
+        )
+        if hf_cache_repo:
+            push_feature_cache_to_hf(
+                repo_id=hf_cache_repo,
+                cache_key=resolved_key,
+                data_dir=root,
+                cache_dir=cache_dir,
+                private=hf_private,
+            )
+        return cache_dir
+
+    if hf_cache_repo and pull_feature_cache_from_hf(
+        repo_id=hf_cache_repo,
+        cache_key=resolved_key,
+        data_dir=root,
+        cache_dir=cache_dir,
+    ):
+        pulled_meta = _local_cache_complete(
+            manifest_path=manifest_path,
+            cache_dir=cache_dir,
+            use_pretrained=use_pretrained,
+            content_model=content_model,
+            f0_backend=f0_backend,
+        )
+        if pulled_meta is not None:
+            return cache_dir
+
     if not manifest_path.exists():
         msg = f"manifest.json not found in {root}. Run `voicepaw2 prepare` first."
         raise FileNotFoundError(msg)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     _speakers, items = _parse_manifest(manifest)
-    cache_dir = content_cache_subdir(
-        root, content_model, use_pretrained=use_pretrained, f0_backend=f0_backend
-    )
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_meta_path = cache_dir / "cache_meta.json"
     banks_path = cache_dir / "speaker_banks.pt"
     profiles_path = cache_dir / "speaker_profiles.pt"
     mel_stats_path = cache_dir / "mel_channel_std.pt"
-
-    if (
-        cache_meta_path.exists()
-        and banks_path.exists()
-        and profiles_path.exists()
-        and mel_stats_path.exists()
-    ):
-        meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
-        if (
-            meta.get("use_pretrained") == use_pretrained
-            and meta.get("content_model") == content_model
-            and meta.get("f0_backend") == f0_backend
-            and meta.get("num_items") == len(items)
-        ):
-            logger.info(
-                "Reusing existing feature cache in %s (%d clips, dim=%s, f0=%s)",
-                cache_dir,
-                meta["num_items"],
-                meta.get("content_dim"),
-                f0_backend,
-            )
-            return cache_dir
 
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     mel_ext = BigVGANMelSpectrogram().to(dev)
@@ -713,6 +789,14 @@ def prepare_feature_cache(
         f0_backend,
         len(speaker_profiles),
     )
+    if hf_cache_repo:
+        push_feature_cache_to_hf(
+            repo_id=hf_cache_repo,
+            cache_key=resolved_key,
+            data_dir=root,
+            cache_dir=cache_dir,
+            private=hf_private,
+        )
     return cache_dir
 
 
@@ -736,6 +820,7 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
         split: str = "train",
         segment_frames: int = 192,
         formant_aug_prob: float = 0.5,
+        ram_cache: Literal["auto", "on", "off"] = "auto",
     ) -> None:
         """Load manifest index pointing to ``cache/<model_slug>__<f0>/*.pt``."""
         self.root = Path(data_dir)
@@ -789,6 +874,34 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
             else torch.full((100,), 2.5, dtype=torch.float32)
         )
 
+        self._ram_store: dict[int, dict[str, Any]] | None = None
+        if ram_cache != "off" and self.indices:
+            total_bytes = sum(
+                (self.cache_dir / f"{i:06d}.pt").stat().st_size
+                for i in self.indices
+                if (self.cache_dir / f"{i:06d}.pt").exists()
+            )
+            avail_bytes = _available_ram_bytes()
+            should_preload = ram_cache == "on" or (
+                total_bytes > 0 and avail_bytes >= int(total_bytes * 2.2)
+            )
+            if should_preload:
+                logger.info(
+                    "Preloading %d '%s' clips (%.2f GB) into RAM cache (avail=%.1f GB)...",
+                    len(self.indices),
+                    split,
+                    total_bytes / 1e9,
+                    avail_bytes / 1e9,
+                )
+                self._ram_store = {
+                    orig_idx: torch.load(
+                        self.cache_dir / f"{orig_idx:06d}.pt",
+                        map_location="cpu",
+                        weights_only=False,
+                    )
+                    for orig_idx in self.indices
+                }
+
     def __len__(self) -> int:
         """Return number of cached items in this split."""
         return len(self.indices)
@@ -816,8 +929,12 @@ class CachedMelFeatureDataset(Dataset[dict[str, Any]]):
     def __getitem__(self, index: int) -> dict[str, Any]:
         """Load cached BigVGAN mel, normalized speech content, prosody, and speaker metadata."""
         orig_idx = self.indices[index]
-        payload = torch.load(
-            self.cache_dir / f"{orig_idx:06d}.pt", map_location="cpu", weights_only=False
+        payload = (
+            self._ram_store[orig_idx]
+            if self._ram_store is not None
+            else torch.load(
+                self.cache_dir / f"{orig_idx:06d}.pt", map_location="cpu", weights_only=False
+            )
         )
         mel = payload["mel"].float()
         spk_id = int(payload["speaker_id"])
@@ -878,6 +995,7 @@ def build_dataloaders(
     segment_frames: int = 192,
     female_sample_weight: float = 0.78,
     formant_aug_prob: float = 0.5,
+    ram_cache: Literal["auto", "on", "off"] = "auto",
 ) -> tuple[DataLoader[dict[str, Any]], CachedMelFeatureDataset, CachedMelFeatureDataset]:
     """Create gender-balanced training DataLoader and validation dataset."""
     train_ds = CachedMelFeatureDataset(
@@ -888,6 +1006,7 @@ def build_dataloaders(
         split="train",
         segment_frames=segment_frames,
         formant_aug_prob=formant_aug_prob,
+        ram_cache=ram_cache,
     )
     val_ds = CachedMelFeatureDataset(
         data_dir,
@@ -897,6 +1016,7 @@ def build_dataloaders(
         split="val",
         segment_frames=segment_frames,
         formant_aug_prob=0.0,
+        ram_cache=ram_cache,
     )
 
     n_fem = sum(1 for it in train_ds.items if it["is_female"])
@@ -916,5 +1036,6 @@ def build_dataloaders(
         pin_memory=torch.cuda.is_available(),
         drop_last=len(train_ds) >= batch_size,
         persistent_workers=num_workers > 0,
+        prefetch_factor=4 if num_workers > 0 else None,
     )
     return train_loader, train_ds, val_ds

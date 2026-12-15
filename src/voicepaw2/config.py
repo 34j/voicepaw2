@@ -79,7 +79,10 @@ class TrainConfig:
     resume: bool = True
     hf_repo: str | None = None
     hf_subdir: str | None = None
+    hf_cache_repo: str | None = None
+    hf_cache_key: str | None = None
     hf_private: bool = True
+    ram_cache: Literal["auto", "on", "off"] = "auto"
     logger: LoggerBackend = "tensorboard"
     experiment_name: str = "voicepaw2"
     seed: int = 42

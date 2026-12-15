@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import tarfile
@@ -580,6 +581,14 @@ def _run_worker(
 
         # 4) Build bash training script with strict flock single-instance guard
         hf_subdir_flag = f"--hf-subdir {args.hf_subdir} " if args.hf_subdir else ""
+        content_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", args.content_model).strip("_")
+        hf_cache_key = f"{args.preset}__{content_slug}__{args.f0_backend}"
+        hf_cache_repo = (args.hf_cache_repo or "").strip()
+        hf_cache_flags = (
+            f"--hf-cache-repo {hf_cache_repo} --hf-cache-key {hf_cache_key} "
+            if hf_cache_repo
+            else ""
+        )
         hf_flags = (
             f"--hf-repo {args.hf_repo} {hf_subdir_flag}"
             f"{'--hf-private' if args.hf_private else '--no-hf-private'} "
@@ -601,14 +610,28 @@ def _run_worker(
             f"--save-every {args.save_every} "
             f"--val-every {args.val_every} "
             f"--mixed-precision bf16 "
+            f"--ram-cache {args.ram_cache} "
             f"--logger {args.logger} "
             f"--resume "
+            f"{hf_cache_flags}"
             f"{hf_flags}"
             for arch in remaining
         ]
         train_block = "\n".join(train_lines)
         mlflow_extra = "mlflow" if args.logger in {"mlflow", "both"} else ""
         extra_pkgs = " ".join(p for p in ["transformers", "'swift-f0[audio]'", mlflow_extra] if p)
+
+        hf_pull_step = (
+            f"if [ ! -f /content/data/genshin_ja/manifest.json ]; then\n"
+            f'  echo "[remote:{worker}] Checking HF Hub for cached features '
+            f'({hf_cache_repo}/{hf_cache_key})..."\n'
+            f"  voicepaw2 cache --data-dir /content/data/genshin_ja "
+            f"--content-model {args.content_model} --f0-backend {args.f0_backend} "
+            f"{hf_cache_flags} || true\n"
+            f"fi\n"
+            if hf_cache_repo
+            else ""
+        )
 
         remote_bash = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -625,12 +648,12 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 pip install -q --upgrade pip uv
 uv pip install --system --quiet --reinstall 'git+{args.repo_url}' {extra_pkgs}
 mkdir -p /content/runs/voicepaw2
-if [ ! -f /content/data/genshin_ja/manifest.json ]; then
+{hf_pull_step}if [ ! -f /content/data/genshin_ja/manifest.json ]; then
   echo "[remote:{worker}] Preparing curated Genshin Japanese dataset (preset={args.preset})..."
   voicepaw2 prepare --output-dir /content/data/genshin_ja --preset {args.preset} --max-clips-per-speaker {args.max_clips_per_speaker} --cleanup-zips
 fi
 echo "[remote:{worker}] Ensuring BigVGAN-v2 mel + {args.content_model} + {args.f0_backend} feature cache..."
-voicepaw2 cache --data-dir /content/data/genshin_ja --content-model {args.content_model} --f0-backend {args.f0_backend}
+voicepaw2 cache --data-dir /content/data/genshin_ja --content-model {args.content_model} --f0-backend {args.f0_backend} {hf_cache_flags}
 {train_block}
 echo "WORKER_DONE::{session_name}"
 """
@@ -813,6 +836,17 @@ def main() -> None:
         "--hf-subdir",
         default=None,
         help="Optional HF Hub subfolder prefix (e.g. shootout_v3) to isolate experiment runs.",
+    )
+    parser.add_argument(
+        "--hf-cache-repo",
+        default="437aewuh/voicepaw2-cache",
+        help="Private HF Hub dataset repo for reusable HuBERT+SwiftF0 feature cache shards.",
+    )
+    parser.add_argument(
+        "--ram-cache",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Preload cached fp16 features into RAM (default: auto when free RAM >= 2.2x cache).",
     )
     parser.add_argument(
         "--hf-private",
