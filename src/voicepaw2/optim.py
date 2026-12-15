@@ -1,9 +1,10 @@
-"""2026 optimization suite: Cautious Muon + AdamW hybrid, Warmup-Cosine LR, and ModelEMA.
+"""2026 optimization suite: NorMuon + AdEMAMix hybrid, Warmup-Cosine LR, and EDM2 phEMA.
 
 References:
-- Muon (MomentUm Orthogonalized by Newton-Schulz, Keller Jordan 2024/2025)
-- Cautious Optimizers (masks momentum updates whose sign disagrees with current gradient)
-- Combined with AdamW for 1D biases, norms, embeddings, and I/O projections.
+- NorMuon (Neuron-wise Normalized Muon, 2025/2026 — +11% over Muon, +21% over AdamW)
+- AdEMAMix (Pagliardini et al., ICLR 2025 — dual fast+slow gradient EMA for ~2x data efficiency)
+- Cautious sign masking (Liang et al. 2024)
+- EDM2 Power-Function EMA (Karras et al. 2024 — smooth horizon scaling without brittle decay tuning)
 
 """
 
@@ -41,140 +42,174 @@ def _newton_schulz_5(g: Tensor, eps: float = 1e-7) -> Tensor:
     return x.to(g.dtype)
 
 
-class CautiousMuonAdamW(torch.optim.Optimizer):
-    """Hybrid optimizer: Cautious Muon for 2D hidden matrices + AdamW for 1D/embeddings/heads.
+class NorMuonAdEMAMix(torch.optim.Optimizer):
+    """2026 Hybrid Optimizer: NorMuon (2D hidden matrices) + AdEMAMix (1D/embeddings/heads).
 
-    Automatically splits parameters into two groups:
-    - ``use_muon=True``: hidden 2D weight matrices (including Conv1d weights reshaped to 2D)
-      updated with Newton-Schulz orthogonalized Nesterov momentum + cautious sign masking
-      and dimension-matched RMS scaling ``sqrt(max(1, rows / cols))``.
-    - ``use_muon=False``: embeddings, norms, biases, scalars, and I/O projections updated
-      with decoupled AdamW.
+    - ``use_muon=True``: Newton-Schulz orthogonalized Nesterov momentum + optional cautious
+      sign masking + **NorMuon** neuron-wise second-order normalization (balances per-row
+      energy across output neurons while preserving overall spectral RMS norm).
+    - ``use_muon=False``: **AdEMAMix** (fast + slow gradient EMAs) with decoupled weight decay.
     """
 
     def __init__(
         self,
         params: Iterable[dict[str, Any]],
         *,
-        muon_lr: float = 0.015,
+        muon_lr: float = 0.012,
         adam_lr: float = 3e-4,
         momentum: float = 0.95,
-        betas: tuple[float, float] = (0.9, 0.95),
+        normuon_beta2: float = 0.95,
+        betas: tuple[float, float, float] = (0.9, 0.999, 0.999),
+        ademamix_alpha: float = 4.0,
+        ademamix_warmup: int = 2000,
         weight_decay: float = 0.01,
         eps: float = 1e-8,
         cautious: bool = True,
+        neuron_norm: bool = True,
     ) -> None:
-        """Initialize hybrid parameter groups."""
+        """Initialize hybrid NorMuon + AdEMAMix parameter groups."""
         defaults: dict[str, Any] = {
             "lr": adam_lr,
             "muon_lr": muon_lr,
             "adam_lr": adam_lr,
             "momentum": momentum,
+            "normuon_beta2": normuon_beta2,
             "betas": betas,
+            "ademamix_alpha": ademamix_alpha,
+            "ademamix_warmup": ademamix_warmup,
             "weight_decay": weight_decay,
             "eps": eps,
             "cautious": cautious,
+            "neuron_norm": neuron_norm,
             "use_muon": False,
         }
         super().__init__(params, defaults)
 
+    def _step_muon_group(self, group: dict[str, Any]) -> None:
+        lr = float(group["lr"])
+        wd = float(group["weight_decay"])
+        cautious = bool(group.get("cautious", True))
+        mom = float(group["momentum"])
+        beta2_n = float(group.get("normuon_beta2", 0.95))
+        neuron_norm = bool(group.get("neuron_norm", True))
+        for p in group["params"]:
+            if p.grad is None or p.grad.is_sparse:
+                continue
+            g = p.grad
+            state = self.state[p]
+            if "momentum_buffer" not in state:
+                state["momentum_buffer"] = torch.zeros_like(g)
+                state["step"] = 0
+            state["step"] += 1
+            buf: Tensor = state["momentum_buffer"]
+            buf.mul_(mom).add_(g)
+            u = g.add(buf, alpha=mom)
+            if cautious:
+                mask = (u * g > 0).to(u.dtype)
+                u = u * mask / mask.mean().clamp_min(1e-3)
+
+            orig_shape = u.shape
+            mat = u.reshape(orig_shape[0], -1)
+            if mat.shape[0] >= 2 and mat.shape[1] >= 2:
+                orth = _newton_schulz_5(mat)
+                if neuron_norm:
+                    row_sq = orth.float().pow(2).mean(dim=-1, keepdim=True)
+                    if "row_v" not in state:
+                        state["row_v"] = row_sq.clone()
+                    else:
+                        state["row_v"].mul_(beta2_n).add_(row_sq, alpha=1.0 - beta2_n)
+                    bc = 1.0 - beta2_n ** int(state["step"])
+                    row_rms = (state["row_v"] / bc).sqrt().clamp_min(1e-6)
+                    pre_norm = orth.float().norm().clamp_min(1e-6)
+                    balanced = orth.float() / row_rms
+                    post_norm = balanced.norm().clamp_min(1e-6)
+                    orth = (balanced * (pre_norm / post_norm)).to(orth.dtype)
+                scale = math.sqrt(max(1.0, mat.shape[0] / mat.shape[1]))
+                upd = orth.reshape(orig_shape) * scale
+            else:
+                upd = u
+
+            if wd > 0.0:
+                p.mul_(1.0 - lr * wd)
+            p.add_(upd, alpha=-lr)
+
+    def _step_ademamix_group(self, group: dict[str, Any]) -> None:
+        lr = float(group["lr"])
+        wd = float(group["weight_decay"])
+        cautious = bool(group.get("cautious", True))
+        eps = float(group["eps"])
+        beta1, beta2, beta3 = group["betas"]
+        alpha_max = float(group.get("ademamix_alpha", 4.0))
+        t_alpha = max(1, int(group.get("ademamix_warmup", 2000)))
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            g = p.grad
+            state = self.state[p]
+            if "step" not in state:
+                state["step"] = 0
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_slow"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
+            state["step"] += 1
+            step_n = int(state["step"])
+            m1: Tensor = state["exp_avg"]
+            m2: Tensor = state["exp_avg_slow"]
+            v: Tensor = state["exp_avg_sq"]
+
+            alpha_t = alpha_max * min(1.0, step_n / float(t_alpha))
+            m1.mul_(beta1).add_(g, alpha=1.0 - beta1)
+            m2.mul_(beta3).add_(g, alpha=1.0 - beta3)
+            v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+
+            bc1 = 1.0 - beta1**step_n
+            bc2 = 1.0 - beta2**step_n
+            denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
+            combined = (m1 / bc1) + alpha_t * m2
+            upd = combined / denom
+            if cautious:
+                mask = (upd * g > 0).to(upd.dtype)
+                upd = upd * mask / mask.mean().clamp_min(1e-3)
+
+            if wd > 0.0:
+                p.mul_(1.0 - lr * wd)
+            p.add_(upd, alpha=-lr)
+
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
-        """Perform one hybrid Cautious Muon + AdamW optimization step."""
+        """Perform one hybrid NorMuon + AdEMAMix optimization step."""
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
 
         for group in self.param_groups:
-            use_muon = bool(group.get("use_muon", False))
-            lr = float(group["lr"])
-            wd = float(group["weight_decay"])
-            cautious = bool(group.get("cautious", True))
-
-            if use_muon:
-                mom = float(group["momentum"])
-                for p in group["params"]:
-                    if p.grad is None:
-                        continue
-                    g = p.grad
-                    if g.is_sparse:
-                        continue
-                    state = self.state[p]
-                    if "momentum_buffer" not in state:
-                        state["momentum_buffer"] = torch.zeros_like(g)
-                    buf: Tensor = state["momentum_buffer"]
-                    buf.mul_(mom).add_(g)
-                    # Nesterov lookahead update
-                    u = g.add(buf, alpha=mom)
-                    # Cautious masking: keep directions aligned with current gradient
-                    if cautious:
-                        mask = (u * g > 0).to(u.dtype)
-                        mask_scale = mask.mean().clamp_min(1e-3)
-                        u = u * mask / mask_scale
-
-                    orig_shape = u.shape
-                    mat = u.reshape(orig_shape[0], -1)
-                    if mat.shape[0] >= 2 and mat.shape[1] >= 2:
-                        orth = _newton_schulz_5(mat)
-                        # Spectral RMS scaling matching Muon literature
-                        scale = math.sqrt(max(1.0, mat.shape[0] / mat.shape[1]))
-                        upd = orth.reshape(orig_shape) * scale
-                    else:
-                        upd = u
-
-                    if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(upd, alpha=-lr)
+            if bool(group.get("use_muon", False)):
+                self._step_muon_group(group)
             else:
-                beta1, beta2 = group["betas"]
-                eps = float(group["eps"])
-                for p in group["params"]:
-                    if p.grad is None:
-                        continue
-                    g = p.grad
-                    state = self.state[p]
-                    if "step" not in state:
-                        state["step"] = 0
-                        state["exp_avg"] = torch.zeros_like(p)
-                        state["exp_avg_sq"] = torch.zeros_like(p)
-                    state["step"] += 1
-                    step_n = int(state["step"])
-                    exp_avg: Tensor = state["exp_avg"]
-                    exp_avg_sq: Tensor = state["exp_avg_sq"]
-
-                    exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
-
-                    bc1 = 1.0 - beta1**step_n
-                    bc2 = 1.0 - beta2**step_n
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
-                    upd = (exp_avg / bc1) / denom
-                    if cautious:
-                        mask = (upd * g > 0).to(upd.dtype)
-                        mask_scale = mask.mean().clamp_min(1e-3)
-                        upd = upd * mask / mask_scale
-
-                    if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(upd, alpha=-lr)
+                self._step_ademamix_group(group)
 
         return loss
+
+
+# Backwards-compatible alias
+CautiousMuonAdamW = NorMuonAdEMAMix
 
 
 def build_optimizer(
     model: nn.Module,
     *,
-    optimizer_name: str = "muon",
+    optimizer_name: str = "normuon",
     muon_lr: float = 0.012,
     adam_lr: float = 3e-4,
     weight_decay: float = 0.01,
 ) -> torch.optim.Optimizer:
-    """Create Cautious Muon+AdamW hybrid or AdamW optimizer with smart parameter routing."""
+    """Create NorMuon+AdEMAMix, Cautious Muon, or AdamW optimizer with smart parameter routing."""
     muon_params: list[nn.Parameter] = []
     adam_decay_params: list[nn.Parameter] = []
     adam_nodecay_params: list[nn.Parameter] = []
 
+    use_matrix_opt = optimizer_name in {"normuon", "muon"}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -188,10 +223,12 @@ def build_optimizer(
             or "beta" in lower
             or "emb" in lower
             or "null_" in lower
+            or "mhc" in lower
+            or "h_res" in lower
         )
         is_io_head = "out_proj" in lower or "base_head" in lower or "mel_in" in lower
         if (
-            optimizer_name == "muon"
+            use_matrix_opt
             and p.ndim >= 2
             and not is_no_decay
             and not is_io_head
@@ -242,12 +279,14 @@ def build_optimizer(
             "weight_decay": 0.0,
             "use_muon": False,
         })
-    return CautiousMuonAdamW(
+    return NorMuonAdEMAMix(
         groups,
         muon_lr=muon_lr,
         adam_lr=adam_lr,
         weight_decay=weight_decay,
         cautious=True,
+        neuron_norm=(optimizer_name == "normuon"),
+        ademamix_alpha=4.0 if optimizer_name == "normuon" else 0.0,
     )
 
 
@@ -273,20 +312,33 @@ def update_cosine_lr(
 
 
 class ModelEMA[M: nn.Module]:
-    """Exponential Moving Average of model weights with warmup ramp for Flow Matching."""
+    """Model weight EMA supporting standard warmup-EMA or EDM2 Power-Function EMA (phEMA)."""
 
-    def __init__(self, model: M, decay: float = 0.999) -> None:
+    def __init__(
+        self,
+        model: M,
+        decay: float = 0.999,
+        *,
+        use_phema: bool = True,
+        phema_gamma: float = 16.97,
+    ) -> None:
         """Create shadow copy of ``model`` in eval mode."""
         self.decay = decay
+        self.use_phema = use_phema
+        self.phema_gamma = phema_gamma
         self.shadow: M = copy.deepcopy(model).eval()
         for p in self.shadow.parameters():
             p.requires_grad = False
 
     @torch.no_grad()
     def update(self, model: nn.Module, step: int) -> None:
-        """Blend ``model`` parameters into shadow copy using warmed-up decay."""
-        # Fast warmup early so EMA doesn't lag behind at step 1..2000
-        eff_decay = min(self.decay, (1.0 + step) / (10.0 + step))
+        """Blend ``model`` parameters into shadow copy using phEMA or warmed-up EMA."""
+        if self.use_phema:
+            # EDM2 power-function EMA: beta(t) = (1 - 1 / (t + 1))^(gamma + 1)
+            t = max(1, step)
+            eff_decay = min(self.decay, (1.0 - 1.0 / float(t + 1)) ** (self.phema_gamma + 1.0))
+        else:
+            eff_decay = min(self.decay, (1.0 + step) / (10.0 + step))
         for sp, mp in zip(self.shadow.parameters(), model.parameters(), strict=True):
             sp.lerp_(mp.detach().to(sp.dtype), 1.0 - eff_decay)
         for sb, mb in zip(self.shadow.buffers(), model.buffers(), strict=True):

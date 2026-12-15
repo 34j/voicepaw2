@@ -36,6 +36,10 @@ dependencies = [
   "torch>=2.6",
   "tqdm>=4.67",
 ]
+optional-dependencies.full = [
+  "swift-f0[audio]>=0.1",
+  "transformers>=4.48",
+]
 urls."Bug Tracker" = "https://github.com/34j/voicepaw2/issues"
 urls.Changelog = "https://github.com/34j/voicepaw2/blob/main/CHANGELOG.md"
 urls.documentation = "https://voicepaw2.readthedocs.io"

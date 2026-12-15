@@ -1,4 +1,4 @@
-"""Comprehensive tests for voicepaw2 (Zero-GAN Residual MeanFlow + BigVGAN-v2)."""
+"""Comprehensive tests for 2026 voicepaw2 (iMF + 3 Backbones + Any-to-1 & Few-Shot 1-to-1)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,17 @@ import pytest
 import soundfile as sf
 import torch
 
-from voicepaw2.config import ArchName, TrainConfig
-from voicepaw2.content import knn_replace_content, prepare_feature_cache
+from voicepaw2.config import AdaptConfig, ArchName, AudioConfig, TrainConfig
+from voicepaw2.content import (
+    DEFAULT_CONTENT_DIM,
+    calibrate_source_profile,
+    knn_replace_content,
+    prepare_feature_cache,
+)
+from voicepaw2.dsp import InstrumentFeatureExtractor, SourceProfile, perturb_formant_pitch_wav
 from voicepaw2.models import ALL_ARCHS, create_model
 from voicepaw2.optim import ModelEMA, build_optimizer, update_cosine_lr
-from voicepaw2.trainer import VoiceConverter, run_arena, train_model
+from voicepaw2.trainer import VoiceConverter, adapt_few_shot, run_arena, train_model
 from voicepaw2.vocoder import (
     BIGVGAN_N_MELS,
     BIGVGAN_SR,
@@ -43,7 +49,7 @@ def _write_synthetic_dataset(root: Path) -> Path:
             "speaker_id": 1,
             "name": "Dainsleif",
             "gender": "male",
-            "f0_log_mean": math.log(105.0),
+            "f0_log_mean": math.log(92.0),
             "f0_log_std": 0.2,
         },
     ]
@@ -55,7 +61,7 @@ def _write_synthetic_dataset(root: Path) -> Path:
         is_fem = spk["gender"] == "female"
         spk_dir = root / "wavs" / spk_name
         spk_dir.mkdir(parents=True, exist_ok=True)
-        f0 = 320.0 if is_fem else 105.0
+        f0 = 320.0 if is_fem else 92.0
         for idx in range(3):
             wav = 0.25 * np.sin(2.0 * np.pi * f0 * t) + 0.08 * np.sin(4.0 * np.pi * f0 * t)
             wav += 0.01 * rng.standard_normal(len(t)).astype(np.float32)
@@ -79,6 +85,25 @@ def _write_synthetic_dataset(root: Path) -> Path:
     return root
 
 
+def test_exact_unbiased_yin_tracks_deep_male_f0_and_formant_perturbation() -> None:
+    t = torch.arange(BIGVGAN_SR, dtype=torch.float32) / BIGVGAN_SR
+    # Deep 85 Hz male harmonic signal
+    wav = (
+        0.3 * torch.sin(2 * math.pi * 85.0 * t) + 0.15 * torch.sin(4 * math.pi * 85.0 * t)
+    ).unsqueeze(0)
+    ext = InstrumentFeatureExtractor(AudioConfig())
+    _, f0, uv, hnr = ext.extract_yingram_and_f0(wav)
+    voiced = uv[0, 0] > 0.5
+    assert voiced.float().mean().item() > 0.75
+    med_f0 = float(f0[0, 0][voiced].median().item())
+    assert 80.0 <= med_f0 <= 90.0
+    assert torch.isfinite(hnr).all()
+
+    warped = perturb_formant_pitch_wav(wav, formant_ratio=0.82, tilt_db=-4.0)
+    assert warped.shape == wav.shape
+    assert torch.isfinite(warped).all()
+
+
 def test_bigvgan_mel_and_fallback_vocoder() -> None:
     mel_ext = BigVGANMelSpectrogram()
     wav = torch.randn(2, BIGVGAN_SR // 2) * 0.1
@@ -97,14 +122,22 @@ def test_bigvgan_mel_and_fallback_vocoder() -> None:
 
 
 @pytest.mark.parametrize("arch", ALL_ARCHS)
-def test_architectures_muon_and_sampling(arch: ArchName) -> None:
-    model = create_model(arch, num_speakers=4, model_dim=64, num_layers=4, num_heads=4)
-    ema = ModelEMA(model)
-    opt = build_optimizer(model, optimizer_name="muon")
+def test_architectures_normuon_imf_and_user_controls(arch: ArchName) -> None:
+    model = create_model(
+        arch,
+        num_speakers=4,
+        model_dim=64,
+        num_layers=4,
+        num_heads=4,
+        content_dim=DEFAULT_CONTENT_DIM,
+    )
+    model.set_mel_channel_std(torch.linspace(3.0, 1.5, BIGVGAN_N_MELS))
+    ema = ModelEMA(model, use_phema=True)
+    opt = build_optimizer(model, optimizer_name="normuon")
 
     bsz, t = 4, 64
     mel = torch.randn(bsz, BIGVGAN_N_MELS, t) - 5.0
-    content = torch.randn(bsz, 1024, t)
+    content = torch.randn(bsz, DEFAULT_CONTENT_DIM, t)
     f0 = torch.full((bsz, 1, t), 280.0)
     uv = torch.ones(bsz, 1, t)
     rms = torch.zeros(bsz, 1, t)
@@ -125,55 +158,53 @@ def test_architectures_muon_and_sampling(arch: ArchName) -> None:
         ema_model=ema.shadow,
     )
     assert torch.isfinite(losses.total)
+    assert torch.isfinite(losses.imf_l1)
+    assert torch.isfinite(losses.diff_mel)
+    assert torch.isfinite(losses.dispersive)
     losses.total.backward()
     opt.step()
     ema.update(model, step=1)
 
-    bank = torch.randn(32, 1024)
-    ret = knn_replace_content(content[:1], bank, index_rate=0.5, top_k=4)
-    assert ret.shape == (1, 1024, t)
+    bank = torch.randn(32, DEFAULT_CONTENT_DIM)
+    ret = knn_replace_content(content[:1], bank, index_rate=0.4, top_k=4)
+    assert ret.shape == (1, DEFAULT_CONTENT_DIM, t)
 
-    mel_1 = ema.shadow.sample_mel(
-        content=ret,
-        target_f0=f0[:1],
-        uv=uv[:1],
-        rms=rms[:1],
-        hnr=hnr[:1],
-        flux=flux[:1],
-        speaker_id=spk[:1],
-        steps=1,
-        cfg_scale=1.75,
-        seed=0,
-    )
-    mel_4 = ema.shadow.sample_mel(
-        content=ret,
-        target_f0=f0[:1],
-        uv=uv[:1],
-        rms=rms[:1],
-        hnr=hnr[:1],
-        flux=flux[:1],
-        speaker_id=spk[:1],
-        steps=4,
-        cfg_scale=1.75,
-        seed=0,
-    )
-    assert mel_1.shape == (1, BIGVGAN_N_MELS, t)
-    assert mel_4.shape == (1, BIGVGAN_N_MELS, t)
-    assert torch.isfinite(mel_1).all()
-    assert torch.isfinite(mel_4).all()
+    for steps, p_adh, b_adh, cuteness in [(1, 1.0, 1.0, 0.0), (4, 0.5, 0.5, 1.0)]:
+        mel_out = ema.shadow.sample_mel(
+            content=ret,
+            target_f0=f0[:1],
+            uv=uv[:1],
+            rms=rms[:1],
+            hnr=hnr[:1],
+            flux=flux[:1],
+            speaker_id=spk[:1],
+            steps=steps,
+            cfg_scale=1.75,
+            pitch_adherence=p_adh,
+            breathiness_adherence=b_adh,
+            formant_cuteness=cuteness,
+            cfg_zero_star=True,
+            seed=0,
+        )
+        assert mel_out.shape == (1, BIGVGAN_N_MELS, t)
+        assert torch.isfinite(mel_out).all()
 
 
-def test_end_to_end_cache_train_resume_arena_and_convert(tmp_path: Path) -> None:
+def test_end_to_end_any_to_one_and_optional_few_shot_one_to_one(tmp_path: Path) -> None:
     data_dir = _write_synthetic_dataset(tmp_path / "data")
     out_dir = tmp_path / "runs"
 
-    cache_dir = prepare_feature_cache(data_dir, use_pretrained=False, device="cpu")
+    cache_dir = prepare_feature_cache(
+        data_dir, use_pretrained=False, f0_backend="yin", device="cpu"
+    )
     assert (cache_dir / "speaker_banks.pt").exists()
+    assert (cache_dir / "speaker_profiles.pt").exists()
+    assert (cache_dir / "mel_channel_std.pt").exists()
 
     cfg = TrainConfig(
         data_dir=str(data_dir),
         output_dir=str(out_dir),
-        arch="deltanet_meanflow",
+        arch="zipformer_mhc",
         model_dim=64,
         num_layers=4,
         num_heads=4,
@@ -185,6 +216,7 @@ def test_end_to_end_cache_train_resume_arena_and_convert(tmp_path: Path) -> None
         mixed_precision="no",
         val_every=2,
         save_every=2,
+        f0_backend="yin",
         use_pretrained_content=False,
         use_pretrained_vocoder=False,
         logger="tensorboard",
@@ -199,24 +231,73 @@ def test_end_to_end_cache_train_resume_arena_and_convert(tmp_path: Path) -> None
     assert ckpt2.exists()
 
     # Arena helper on 1 arch
-    res = run_arena(cfg, archs=("rwkv7_resflow",), steps_per_arch=1)
-    assert res["rwkv7_resflow"].exists()
+    res = run_arena(cfg, archs=("rwkv7_convnext_snake",), steps_per_arch=1)
+    assert res["rwkv7_convnext_snake"].exists()
 
-    # Run VoiceConverter inference
-    conv = VoiceConverter(
+    # Mode A: Pure Any-to-One conversion (no SourceProfile, no LoRA adapter)
+    conv_any = VoiceConverter(
         ckpt2,
         speaker_banks_path=cache_dir / "speaker_banks.pt",
         device="cpu",
         use_pretrained_vocoder=False,
         use_pretrained_content=False,
+        f0_backend="yin",
     )
-    out_wav = conv.convert_file(
+    out_any = conv_any.convert_file(
         data_dir / "wavs" / "Dainsleif" / "clip_002.wav",
-        tmp_path / "converted.wav",
+        tmp_path / "converted_any.wav",
+        target_speaker="Nahida",
+        steps=2,
+        pitch_adherence=0.8,
+        formant_cuteness=0.5,
+    )
+    assert out_any.exists()
+    y, sr = sf.read(out_any)
+    assert sr == BIGVGAN_SR
+    assert len(y) > 0
+
+    # Mode B: Optional One(Few-Shot)-to-One (SourceProfile calibration + LoRA adapter)
+    prof = calibrate_source_profile(
+        data_dir / "wavs" / "Dainsleif",
+        source_name="Dainsleif",
+        use_pretrained=False,
+        f0_backend="yin",
+        device="cpu",
+    )
+    prof_path = prof.save(tmp_path / "dainsleif_profile.pt")
+    loaded_prof = SourceProfile.load(prof_path)
+    assert 80.0 <= loaded_prof.f0_median_hz <= 105.0
+
+    lora_path = adapt_few_shot(
+        AdaptConfig(
+            checkpoint=str(ckpt2),
+            target_dir=str(data_dir / "wavs" / "Nahida"),
+            target_speaker="Nahida",
+            output_path=str(tmp_path / "nahida_lora.safetensors"),
+            steps=2,
+            batch_size=2,
+            lora_rank=4,
+            segment_frames=64,
+            use_pretrained_content=False,
+            f0_backend="yin",
+        )
+    )
+    assert lora_path.exists()
+
+    conv_1to1 = VoiceConverter(
+        ckpt2,
+        speaker_banks_path=cache_dir / "speaker_banks.pt",
+        source_profile_path=prof_path,
+        adapter_path=lora_path,
+        device="cpu",
+        use_pretrained_vocoder=False,
+        use_pretrained_content=False,
+        f0_backend="yin",
+    )
+    out_1to1 = conv_1to1.convert_file(
+        data_dir / "wavs" / "Dainsleif" / "clip_002.wav",
+        tmp_path / "converted_1to1.wav",
         target_speaker="Nahida",
         steps=2,
     )
-    assert out_wav.exists()
-    y, sr = sf.read(out_wav)
-    assert sr == BIGVGAN_SR
-    assert len(y) > 0
+    assert out_1to1.exists()

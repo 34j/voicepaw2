@@ -1,16 +1,18 @@
 """2025-2026 neural building blocks for voicepaw2.
 
 Includes:
-- Norms: ``RMSNorm`` & ``DyT`` (Dynamic Tanh, CVPR 2025 — norm-free fast inference)
-- Activations: ``SwiGLU``, ``xIELU`` (2025 learnable piecewise activation), ``SnakeBeta1d``
-- Conditioning: ``AdaLNZero`` (zero-initialized residual gate modulation)
+- Norms & Residual Topology: ``RMSNorm``, ``DyT`` (CVPR 2025), ``ManifoldHyperConnection``
+  (DeepSeek mHC 2025/2026 — Sinkhorn-Knopp doubly stochastic 4-stream residual routing)
+- Activations: ``SwiGLU``, ``DoubleSwish`` (Zipformer), ``xIELU`` (2025), ``SnakeBeta1d``
+- Quantization: ``FSQBottleneck`` (Finite Scalar Quantization, zero codebook collapse)
+- Conditioning: ``AdaLNZeroMod``
 - Sequence Mixers:
-  1. ``ChunkedGatedDeltaNet`` (ICLR 2025 / Qwen3-Next / Kimi Linear — selective decay +
-     error-correcting delta rule, O(N) chunked parallel GPU training & O(1) streaming state)
-  2. ``LocalRoPEAttention`` (QK-Norm + Rotary Position Embedding + sliding window)
-  3. ``RWKV7TimeMix`` (2025 RWKV-7 "Goose" generalized delta rule with vector state decay,
-     decoupled erase/write keys & token shift)
-  4. ``ConvNeXtV2SnakeBlock`` (depthwise conv + Global Response Norm + SnakeBeta)
+  1. ``LocalRoPEAttention`` with **Value Residual Learning (ResFormer, ACL 2025)** + QK-Norm
+  2. ``ZipformerConvModule`` (k2-fsa speech ConvModule with GLU + DoubleSwish)
+  3. ``DeltaProductLayer`` (2025 multi-step Householder Gated DeltaNet, O(N) chunked)
+  4. ``RWKV7TimeMix`` (2025 RWKV-7 "Goose" generalized delta rule, O(1) streaming)
+  5. ``ConvNeXtV2SnakeBlock`` (depthwise conv + Global Response Norm + SnakeBeta)
+- Few-Shot Adaptation: ``LoRALinear``, ``inject_lora``, ``extract_lora_state_dict``
 """
 
 from __future__ import annotations
@@ -50,6 +52,14 @@ class DyT(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         """Apply element-wise ``weight * tanh(alpha * x) + bias``."""
         return torch.tanh(self.alpha * x) * self.weight + self.bias
+
+
+class DoubleSwish(nn.Module):
+    """Zipformer non-monotonic activation ``x * sigmoid(x - 1)``."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Compute DoubleSwish activation."""
+        return x * torch.sigmoid(x - 1.0)
 
 
 class XIELU(nn.Module):
@@ -106,6 +116,22 @@ class SwiGLUFFN(nn.Module):
         return self.w_down(F.silu(gate) * up)
 
 
+class DoubleSwishFFN(nn.Module):
+    """Zipformer feed-forward module using DoubleSwish activation."""
+
+    def __init__(self, dim: int, mult: float = 3.0) -> None:
+        """Initialize up/down projections with DoubleSwish."""
+        super().__init__()
+        hidden = max(64, (int(dim * mult) // 32) * 32)
+        self.w1 = nn.Linear(dim, hidden)
+        self.act = DoubleSwish()
+        self.w2 = nn.Linear(hidden, dim)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Compute ``W2(DoubleSwish(W1 x))``."""
+        return self.w2(self.act(self.w1(x)))
+
+
 class XIELUFFN(nn.Module):
     """Channel-mixing FFN using trainable 2025 ``xIELU`` activation."""
 
@@ -120,6 +146,33 @@ class XIELUFFN(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         """Compute ``W2(xIELU(W1 x))``."""
         return self.w2(self.act(self.w1(x)))
+
+
+class FSQBottleneck(nn.Module):
+    """Finite Scalar Quantization (FSQ) discrete anti-manliness bottleneck (zero collapse)."""
+
+    levels: Tensor
+
+    def __init__(self, dim: int, levels: tuple[int, ...] = (8, 5, 5, 5)) -> None:
+        """Initialize projection to/from FSQ integer grid."""
+        super().__init__()
+        self.code_dim = len(levels)
+        self.in_proj = nn.Conv1d(dim, self.code_dim, kernel_size=1)
+        self.out_proj = nn.Conv1d(self.code_dim, dim, kernel_size=1)
+        self.register_buffer(
+            "levels",
+            torch.tensor(levels, dtype=torch.float32).view(1, -1, 1),
+            persistent=False,
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Quantize ``(B, D, T)`` via bounded scalar rounding with straight-through gradient."""
+        z = self.in_proj(x).float()
+        half_w = (self.levels - 1.0) * 0.5
+        bounded = torch.tanh(z) * half_w
+        quantized = bounded + (torch.round(bounded) - bounded).detach()
+        norm_q = (quantized / half_w.clamp_min(1.0)).to(x.dtype)
+        return self.out_proj(norm_q)
 
 
 class AdaLNZeroMod(nn.Module):
@@ -137,6 +190,47 @@ class AdaLNZeroMod(nn.Module):
         return self.proj(F.silu(c)).chunk(6, dim=-1)
 
 
+class ManifoldHyperConnection(nn.Module):
+    """DeepSeek mHC (2025/2026): Manifold-Constrained Hyper-Connection residual router.
+
+    Projects stream-mixing matrix ``H_res`` onto the Birkhoff polytope of doubly stochastic
+    matrices via Sinkhorn-Knopp iterations, preserving exact identity mapping while enabling
+    multi-stream residual routing across depth with minimal compute overhead.
+    """
+
+    def __init__(self, num_streams: int = 4, sinkhorn_iters: int = 5) -> None:
+        """Initialize near-identity stream mixing logits and pre/post projections."""
+        super().__init__()
+        self.num_streams = num_streams
+        self.sinkhorn_iters = sinkhorn_iters
+        # Initialize H_res strongly diagonal so Sinkhorn starts near identity
+        init_res = torch.full((num_streams, num_streams), -2.5)
+        init_res.fill_diagonal_(2.5)
+        self.h_res_logits = nn.Parameter(init_res)
+        self.h_pre_logits = nn.Parameter(torch.zeros(num_streams))
+        self.h_post_logits = nn.Parameter(torch.zeros(num_streams))
+
+    def _doubly_stochastic(self) -> Tensor:
+        """Project ``h_res_logits`` onto Birkhoff polytope via Sinkhorn-Knopp."""
+        m = torch.exp(self.h_res_logits.float().clamp(-8.0, 8.0))
+        for _ in range(self.sinkhorn_iters):
+            m = m / m.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            m = m / m.sum(dim=-2, keepdim=True).clamp_min(1e-6)
+        return m
+
+    def read_stream(self, streams: Tensor) -> Tensor:
+        """Mix ``streams (B, T, S, D)`` into a single sublayer input ``(B, T, D)``."""
+        w_pre = F.softmax(self.h_pre_logits.float(), dim=0).to(streams.dtype)
+        return torch.einsum("s,btsd->btd", w_pre, streams)
+
+    def write_stream(self, streams: Tensor, delta: Tensor) -> Tensor:
+        """Mix existing streams via doubly stochastic ``H_res`` and add ``delta (B, T, D)``."""
+        h_res = self._doubly_stochastic().to(streams.dtype)  # (S, S)
+        mixed = torch.einsum("ij,btjd->btid", h_res, streams)
+        w_post = (2.0 * torch.sigmoid(self.h_post_logits.float())).to(streams.dtype)  # ~1.0 init
+        return mixed + delta.unsqueeze(2) * w_post.view(1, 1, self.num_streams, 1)
+
+
 def _apply_rope(q: Tensor, k: Tensor) -> tuple[Tensor, Tensor]:
     """Apply 1D Rotary Positional Embeddings to ``(B, H, T, Dh)`` tensors."""
     t_len = q.shape[2]
@@ -146,7 +240,7 @@ def _apply_rope(q: Tensor, k: Tensor) -> tuple[Tensor, Tensor]:
         -math.log(10000.0) * torch.arange(half, device=q.device, dtype=torch.float32) / half
     )
     pos = torch.arange(t_len, device=q.device, dtype=torch.float32)
-    angles = torch.outer(pos, freqs)  # (T, half)
+    angles = torch.outer(pos, freqs)
     cos = angles.cos().to(q.dtype)[None, None, :, :]
     sin = angles.sin().to(q.dtype)[None, None, :, :]
 
@@ -158,10 +252,10 @@ def _apply_rope(q: Tensor, k: Tensor) -> tuple[Tensor, Tensor]:
 
 
 class LocalRoPEAttention(nn.Module):
-    """Multi-head RoPE Self-Attention with QK-Norm and optional sliding window."""
+    """Multi-head RoPE Self-Attention with QK-Norm, sliding window & ResFormer Value Residual."""
 
     def __init__(self, dim: int, num_heads: int = 8, window: int = 64) -> None:
-        """Initialize QKV projections, QK-RMSNorm, and output projection."""
+        """Initialize QKV projections, QK-RMSNorm, value-residual mix, and output projection."""
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -169,15 +263,21 @@ class LocalRoPEAttention(nn.Module):
         self.qkv = nn.Linear(dim, dim * 3, bias=False)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
+        # Learnable Value Residual blend (ResFormer, ACL 2025)
+        self.v_res_logit = nn.Parameter(torch.tensor(-1.5))
         self.out = nn.Linear(dim, dim, bias=False)
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Compute local RoPE attention on ``(B, T, D)``."""
+    def forward(self, x: Tensor, v_first: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        """Compute local RoPE attention on ``(B, T, D)``, returning ``(out, v)``."""
         bsz, t_len, dim = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
         q = q.view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = k.view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
         v = v.view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
+        if v_first is not None and v_first.shape == v.shape:
+            lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
+            v = (1.0 - lam) * v + lam * v_first
+
         q = self.q_norm(q)
         k = self.k_norm(k)
         q, k = _apply_rope(q, k)
@@ -188,17 +288,36 @@ class LocalRoPEAttention(nn.Module):
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         else:
             out = F.scaled_dot_product_attention(q, k, v)
-        return self.out(out.transpose(1, 2).reshape(bsz, t_len, dim))
+        return self.out(out.transpose(1, 2).reshape(bsz, t_len, dim)), v
 
 
-class ChunkedGatedDeltaNet(nn.Module):
-    """2025-2026 Gated DeltaNet sequence mixer (pure PyTorch, chunk-parallel/bidirectional).
+class ZipformerConvModule(nn.Module):
+    """k2-fsa Zipformer speech convolution module (GLU + depthwise conv + DoubleSwish)."""
 
-    Implements the error-correcting Gated Delta Rule:
-        S_t = alpha_t * S_{t-1} * (I - beta_t * k_t k_t^T) + beta_t * v_t k_t^T
-        y_t = S_t q_t
-    Runs over chunks of size ``C`` using vectorized matrix ops inside each chunk and exact
-    recurrent state propagation across chunks (O(N) complexity, O(1) streaming state!).
+    def __init__(self, dim: int, kernel_size: int = 7) -> None:
+        """Initialize pointwise GLU, depthwise conv, norm, and output projection."""
+        super().__init__()
+        self.pw1 = nn.Conv1d(dim, dim * 2, kernel_size=1)
+        self.dw = nn.Conv1d(dim, dim, kernel_size=kernel_size, padding=kernel_size // 2, groups=dim)
+        self.norm = RMSNorm(dim)
+        self.act = DoubleSwish()
+        self.pw2 = nn.Conv1d(dim, dim, kernel_size=1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Process ``(B, T, D)`` through local speech convolution."""
+        h = self.pw1(x.transpose(1, 2))
+        a, b = h.chunk(2, dim=1)
+        h = self.dw(a * torch.sigmoid(b)).transpose(1, 2)
+        h = self.act(self.norm(h))
+        return self.pw2(h.transpose(1, 2)).transpose(1, 2)
+
+
+class DeltaProductLayer(nn.Module):
+    """2025-2026 DeltaProduct (multi-step Householder Gated DeltaNet, O(N) chunked).
+
+    Extends Gated DeltaNet by taking ``num_householder`` (default 2) generalized Householder
+    state-transition steps per frame, dramatically boosting state-tracking and pitch/accent
+    memory while preserving parallel chunked GPU training and O(1) streaming state.
     """
 
     def __init__(
@@ -206,127 +325,115 @@ class ChunkedGatedDeltaNet(nn.Module):
         dim: int,
         num_heads: int = 8,
         chunk_size: int = 32,
+        num_householder: int = 2,
         bidirectional: bool = True,
     ) -> None:
-        """Initialize depthwise short conv, Q/K/V/decay/beta projections, and output gate."""
+        """Initialize short conv, multi-step Householder Q/K/V/decay/beta projections."""
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.chunk_size = chunk_size
+        self.num_householder = num_householder
         self.bidirectional = bidirectional
 
-        # Short depthwise conv gives sharp local consonant/onset sensitivity
         self.short_conv = nn.Conv1d(dim, dim, kernel_size=4, padding=0, groups=dim)
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
-        self.alpha_proj = nn.Linear(dim, num_heads)  # selective decay gate in (0, 1)
-        self.beta_proj = nn.Linear(dim, num_heads)  # delta write/erase step size in (0, 1)
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.kv_proj = nn.Linear(dim, dim * 2 * num_householder, bias=False)
+        self.alpha_proj = nn.Linear(dim, num_heads)
+        self.beta_proj = nn.Linear(dim, num_heads * num_householder)
         self.out_gate = nn.Linear(dim, dim, bias=False)
         self.out_norm = RMSNorm(self.head_dim)
         self.out_proj = nn.Linear(dim, dim, bias=False)
-        # Initialize decay moderately slow so phoneme context persists ~15-30 frames
         nn.init.constant_(self.alpha_proj.bias, 2.0)
         nn.init.constant_(self.beta_proj.bias, -1.0)
 
-    def _delta_scan(
+    def _delta_product_scan(
         self,
         q: Tensor,
-        k: Tensor,
-        v: Tensor,
+        ks: list[Tensor],
+        vs: list[Tensor],
         alpha: Tensor,
-        beta: Tensor,
+        betas: list[Tensor],
     ) -> Tensor:
-        """Chunk-accelerated Gated DeltaNet scan in float32 for rock-solid bf16 stability.
-
-        Shapes: ``q, k, v: (B, H, T, Dh)``, ``alpha, beta: (B, H, T, 1)``.
-        """
+        """Chunk-parallel DeltaProduct scan with multi-step Householder composition."""
         bsz, n_heads, t_len, dh = q.shape
         orig_dtype = q.dtype
         qf = q.float()
-        kf = F.normalize(k.float(), dim=-1)  # L2-normalized keys guarantee contraction!
-        vf = v.float()
         af = alpha.float()
-        bf = beta.float()
+        # Combine multi-step Householder keys/values into effective write/erase basis
+        k_list = [F.normalize(k.float(), dim=-1) for k in ks]
+        v_list = [v.float() for v in vs]
+        b_list = [b.float() for b in betas]
 
-        # Pad to multiple of chunk_size
         cs = self.chunk_size
         pad = (cs - (t_len % cs)) % cs
         if pad > 0:
             qf = F.pad(qf, (0, 0, 0, pad))
-            kf = F.pad(kf, (0, 0, 0, pad))
-            vf = F.pad(vf, (0, 0, 0, pad))
             af = F.pad(af, (0, 0, 0, pad), value=1.0)
-            bf = F.pad(bf, (0, 0, 0, pad), value=0.0)
+            k_list = [F.pad(k, (0, 0, 0, pad)) for k in k_list]
+            v_list = [F.pad(v, (0, 0, 0, pad)) for v in v_list]
+            b_list = [F.pad(b, (0, 0, 0, pad), value=0.0) for b in b_list]
 
         n_chunks = qf.shape[2] // cs
         qc = qf.view(bsz, n_heads, n_chunks, cs, dh)
-        kc = kf.view(bsz, n_heads, n_chunks, cs, dh)
-        vc = vf.view(bsz, n_heads, n_chunks, cs, dh)
         ac = af.view(bsz, n_heads, n_chunks, cs, 1)
-        bc = bf.view(bsz, n_heads, n_chunks, cs, 1)
+        kc_list = [k.view(bsz, n_heads, n_chunks, cs, dh) for k in k_list]
+        vc_list = [v.view(bsz, n_heads, n_chunks, cs, dh) for v in v_list]
+        bc_list = [b.view(bsz, n_heads, n_chunks, cs, 1) for b in b_list]
 
-        # Cumulative log-decay within each chunk: (B, H, N, C, 1)
         log_a = torch.log(ac.clamp_min(1e-4))
         cum_log_a = torch.cumsum(log_a, dim=3)
-        # Intra-chunk causal decay matrix D_{i,j} = exp(cum[i] - cum[j]) for i >= j
         causal_mask = torch.tril(torch.ones(cs, cs, device=q.device, dtype=torch.bool))
+        strict_mask = torch.tril(torch.ones(cs, cs, device=q.device, dtype=torch.bool), diagonal=-1)
         diff = (cum_log_a - cum_log_a.transpose(3, 4)).clamp(-30.0, 0.0)
         decay_mat = torch.where(causal_mask, torch.exp(diff), torch.zeros_like(diff))
+        strict_decay = torch.where(strict_mask, decay_mat, torch.zeros_like(decay_mat))
 
-        # Approximate intra-chunk delta correction using one Neumann/Woodbury step:
-        # u = beta * (v - (decay_strict * (K K^T)) (beta * v))
-        bk = bc * kc  # (B, H, N, C, Dh)
-        bv = bc * vc  # (B, H, N, C, Dh)
-        strict_mask = torch.tril(torch.ones(cs, cs, device=q.device, dtype=torch.bool), diagonal=-1)
-        kk = torch.matmul(kc, bk.transpose(-1, -2)) * torch.where(
-            strict_mask, decay_mat, torch.zeros_like(decay_mat)
-        )
-        u_intra = bv - torch.matmul(kk, bv)  # 1st-order exact delta correction inside chunk
+        # Intra-chunk DeltaProduct contribution summed across Householder sub-steps
+        y_intra = qc.new_zeros(qc.shape)
+        u_intra_list: list[Tensor] = []
+        for kc, vc, bc in zip(kc_list, vc_list, bc_list, strict=True):
+            bk = bc * kc
+            bv = bc * vc
+            kk = torch.matmul(kc, bk.transpose(-1, -2)) * strict_decay
+            u_i = bv - torch.matmul(kk, bv)
+            u_intra_list.append(u_i)
+            qk = torch.matmul(qc, kc.transpose(-1, -2)) * decay_mat
+            y_intra = y_intra + torch.matmul(qk, u_i)
 
-        # Intra-chunk output: (decay * (Q K^T)) @ u_intra
-        qk = torch.matmul(qc, kc.transpose(-1, -2)) * decay_mat
-        y_intra = torch.matmul(qk, u_intra)  # (B, H, N, C, Dh)
-
-        # Inter-chunk exact recurrent state propagation: state S has shape (B, H, Dh, Dh)
+        # Inter-chunk multi-step Householder recurrent state propagation
         state = qf.new_zeros((bsz, n_heads, dh, dh))
         y_chunks: list[Tensor] = []
-        chunk_total_decay = torch.exp(cum_log_a[:, :, :, -1:, :].clamp(-30.0, 0.0))  # (B,H,N,1,1)
-        # Decay from each position to chunk end
+        chunk_total_decay = torch.exp(cum_log_a[:, :, :, -1:, :].clamp(-30.0, 0.0))
         decay_to_end = torch.exp((cum_log_a[:, :, :, -1:, :] - cum_log_a).clamp(-30.0, 0.0))
         decay_from_start = torch.exp(cum_log_a.clamp(-30.0, 0.0))
 
         for ci in range(n_chunks):
-            q_i = qc[:, :, ci]  # (B, H, C, Dh)
-            k_i = kc[:, :, ci]  # (B, H, C, Dh)
-            u_i = u_intra[:, :, ci]  # (B, H, C, Dh)
-            bk_i = bk[:, :, ci]  # (B, H, C, Dh)
-            d_start = decay_from_start[:, :, ci]  # (B, H, C, 1)
-            d_end = decay_to_end[:, :, ci]  # (B, H, C, 1)
-
-            # Error-corrected value relative to incoming chunk state
-            retrieved = torch.matmul(k_i * d_start, state.transpose(-1, -2))  # (B, H, C, Dh)
-            delta_u = u_i - bc[:, :, ci] * retrieved
-
-            # Output combines incoming state projection + intra-chunk delta output
+            q_i = qc[:, :, ci]
+            d_start = decay_from_start[:, :, ci]
+            d_end = decay_to_end[:, :, ci]
             y_inter = torch.matmul(q_i * d_start, state.transpose(-1, -2))
             y_chunks.append(y_inter + y_intra[:, :, ci])
 
-            # Update state with chunk decay + rank-C delta write
-            c_decay = chunk_total_decay[:, :, ci]  # (B, H, 1, 1)
-            write = torch.matmul((delta_u * d_end).transpose(-1, -2), k_i)  # (B, H, Dh, Dh)
-            erase = torch.matmul(
-                (bk_i * d_end).transpose(-1, -2),
-                torch.matmul(k_i * d_start, state.transpose(-1, -2)),
-            ).transpose(-1, -2)
-            state = c_decay * state - 0.5 * erase + write
+            # Sequential Householder composition: S <- prod_h (I - beta_h k_h k_h^T) S + writes
+            s_next = chunk_total_decay[:, :, ci] * state
+            for kc, bc, u_all in zip(kc_list, bc_list, u_intra_list, strict=True):
+                k_i = kc[:, :, ci]
+                b_i = bc[:, :, ci]
+                u_i = u_all[:, :, ci]
+                retrieved = torch.matmul(k_i * d_start, s_next.transpose(-1, -2))
+                delta_u = u_i - b_i * retrieved
+                write = torch.matmul((delta_u * d_end).transpose(-1, -2), k_i)
+                s_next = s_next + write
+            state = s_next
 
         y = torch.cat(y_chunks, dim=2)[:, :, :t_len, :]
         return y.to(orig_dtype)
 
     def forward(self, x: Tensor) -> Tensor:
-        """Run Gated DeltaNet (bidirectional for offline/hybrid or causal for streaming)."""
+        """Run bidirectional or causal DeltaProduct mixer on ``(B, T, D)``."""
         bsz, t_len, dim = x.shape
-        # Local short conv (pad 3 on left for causal, or symmetric for bidirectional)
         x_ct = x.transpose(1, 2)
         x_conv = (
             F.silu(self.short_conv(F.pad(x_ct, (1, 2))))
@@ -334,40 +441,46 @@ class ChunkedGatedDeltaNet(nn.Module):
             else F.silu(self.short_conv(F.pad(x_ct, (3, 0))))
         ).transpose(1, 2)
 
-        q, k, v = self.qkv(x_conv).chunk(3, dim=-1)
-        q = q.view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
+        q = self.q_proj(x_conv).view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
+        kv_chunks = self.kv_proj(x_conv).chunk(2 * self.num_householder, dim=-1)
+        ks = [
+            kv_chunks[2 * i].view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
+            for i in range(self.num_householder)
+        ]
+        vs = [
+            kv_chunks[2 * i + 1].view(bsz, t_len, self.num_heads, self.head_dim).transpose(1, 2)
+            for i in range(self.num_householder)
+        ]
         alpha = torch.sigmoid(self.alpha_proj(x_conv)).transpose(1, 2).unsqueeze(-1)
-        beta = torch.sigmoid(self.beta_proj(x_conv)).transpose(1, 2).unsqueeze(-1)
+        betas_raw = torch.sigmoid(self.beta_proj(x_conv)).chunk(self.num_householder, dim=-1)
+        betas = [b.transpose(1, 2).unsqueeze(-1) for b in betas_raw]
 
         if self.bidirectional:
-            # Split heads evenly into forward & backward passes (zero extra FLOPs!)
             half_h = self.num_heads // 2
-            y_fwd = self._delta_scan(
-                q[:, :half_h], k[:, :half_h], v[:, :half_h], alpha[:, :half_h], beta[:, :half_h]
+            y_fwd = self._delta_product_scan(
+                q[:, :half_h],
+                [k[:, :half_h] for k in ks],
+                [v[:, :half_h] for v in vs],
+                alpha[:, :half_h],
+                [b[:, :half_h] for b in betas],
             )
-            y_bwd = self._delta_scan(
+            y_bwd = self._delta_product_scan(
                 q[:, half_h:].flip(2),
-                k[:, half_h:].flip(2),
-                v[:, half_h:].flip(2),
+                [k[:, half_h:].flip(2) for k in ks],
+                [v[:, half_h:].flip(2) for v in vs],
                 alpha[:, half_h:].flip(2),
-                beta[:, half_h:].flip(2),
+                [b[:, half_h:].flip(2) for b in betas],
             ).flip(2)
             y = torch.cat([y_fwd, y_bwd], dim=1)
         else:
-            y = self._delta_scan(q, k, v, alpha, beta)
+            y = self._delta_product_scan(q, ks, vs, alpha, betas)
 
         y = self.out_norm(y).transpose(1, 2).reshape(bsz, t_len, dim)
         return self.out_proj(y * F.silu(self.out_gate(x)))
 
 
 class RWKV7TimeMix(nn.Module):
-    """RWKV-7 ('Goose', 2025) Generalized Delta Rule time-mixing block.
-
-    Features token-shift interpolation, vector-valued state decay ``w_t``, decoupled
-    in-context erase key ``a_t`` and write key ``k_t``, and constant O(1) recurrent state.
-    """
+    """RWKV-7 ('Goose', 2025) Generalized Delta Rule time-mixing block (O(1) streaming)."""
 
     def __init__(self, dim: int, num_heads: int = 8, chunk_size: int = 32) -> None:
         """Initialize RWKV-7 token-shift ratios and generalized delta projections."""
@@ -377,7 +490,6 @@ class RWKV7TimeMix(nn.Module):
         self.head_dim = dim // num_heads
         self.chunk_size = chunk_size
 
-        # Learnable token-shift mixing weights per channel
         self.mu_r = nn.Parameter(torch.full((1, 1, dim), 0.5))
         self.mu_w = nn.Parameter(torch.full((1, 1, dim), 0.5))
         self.mu_k = nn.Parameter(torch.full((1, 1, dim), 0.5))
@@ -387,8 +499,8 @@ class RWKV7TimeMix(nn.Module):
         self.receptance = nn.Linear(dim, dim, bias=False)
         self.key = nn.Linear(dim, dim, bias=False)
         self.value = nn.Linear(dim, dim, bias=False)
-        self.decay = nn.Linear(dim, dim)  # vector-valued decay per channel!
-        self.iclr = nn.Linear(dim, dim)  # in-context learning rate a_t
+        self.decay = nn.Linear(dim, dim)
+        self.iclr = nn.Linear(dim, dim)
         self.gate = nn.Linear(dim, dim, bias=False)
         self.k_bonus = nn.Parameter(torch.zeros(1, num_heads, 1, self.head_dim))
         self.norm = RMSNorm(self.head_dim)
@@ -412,15 +524,12 @@ class RWKV7TimeMix(nn.Module):
             bsz, t_len, self.num_heads, self.head_dim
         )
 
-        # Transpose to (B, H, T, Dh) and run chunked float32 generalized delta evolution
         rf = r.transpose(1, 2).float()
         kf = F.normalize(k.transpose(1, 2).float(), dim=-1)
         vf = v.transpose(1, 2).float()
-        wf = w.transpose(1, 2).float()  # per-dim decay (B, H, T, Dh)
-        af = a.transpose(1, 2).float()  # per-dim erase/write rate (B, H, T, Dh)
+        wf = w.transpose(1, 2).float()
+        af = a.transpose(1, 2).float()
 
-        # Chunk-wise parallel approximation of RWKV-7 vector decay + delta state
-        # Uses scalar head-mean decay inside chunk & full vector decay across chunk boundaries
         cs = self.chunk_size
         pad = (cs - (t_len % cs)) % cs
         if pad > 0:
@@ -447,7 +556,6 @@ class RWKV7TimeMix(nn.Module):
         rk = torch.matmul(rc, kw_write.transpose(-1, -2)) * d_mat
         y_intra = torch.matmul(rk, vc)
 
-        # Vector-valued state evolution across chunks
         state = rf.new_zeros((bsz, self.num_heads, self.head_dim, self.head_dim))
         y_chunks: list[Tensor] = []
         d_start = torch.exp(cum_log_w.clamp(-30.0, 0.0))
@@ -462,17 +570,14 @@ class RWKV7TimeMix(nn.Module):
             ds_i = d_start[:, :, ci]
             de_i = d_end[:, :, ci]
 
-            # State retrieval + RWKV-7 decoupled erase/write delta update
             s_k = torch.matmul(k_i * ds_i, state.transpose(-1, -2))
             y_inter = torch.matmul(r_i * ds_i, state.transpose(-1, -2))
             y_chunks.append(y_inter + y_intra[:, :, ci])
 
-            # Vector decay on state columns + delta replacement
             write = torch.matmul(((v_i - s_k) * a_i * de_i).transpose(-1, -2), k_i)
             state = state * chunk_vec_decay[:, :, ci].unsqueeze(-2) + write
 
         y = torch.cat(y_chunks, dim=2)[:, :, :t_len, :]
-        # Instantaneous key bonus (RWKV-7 r_k * (k * v))
         bonus = (rf[:, :, :t_len] * kf[:, :, :t_len] * self.k_bonus.float()).sum(
             dim=-1, keepdim=True
         ) * vf[:, :, :t_len]
@@ -506,9 +611,67 @@ class ConvNeXtV2SnakeBlock(nn.Module):
         h = self.dwconv(x.transpose(1, 2)).transpose(1, 2)
         h = self.norm(h) * (1.0 + scale) + shift
         h_ct = self.act(self.pw1(h.transpose(1, 2)))
-        # Global Response Normalization (ConvNeXt-v2)
         gx = torch.linalg.vector_norm(h_ct.float(), ord=2, dim=-1, keepdim=True).to(h_ct.dtype)
         nx = gx / (gx.mean(dim=1, keepdim=True) + 1e-6)
         h_ct = self.grn_gamma * (h_ct * nx) + self.grn_beta + h_ct
         h = self.pw2(h_ct).transpose(1, 2)
         return x + gate * h
+
+
+class LoRALinear(nn.Module):
+    """Low-Rank Adaptation wrapper for optional one(few-shot)-to-one specialization."""
+
+    def __init__(self, base: nn.Linear, rank: int = 8, alpha: float = 16.0) -> None:
+        """Freeze ``base`` linear layer and attach trainable low-rank A/B factors."""
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.rank = rank
+        self.scale = alpha / float(max(1, rank))
+        self.lora_a = nn.Parameter(torch.empty(rank, base.in_features))
+        self.lora_b = nn.Parameter(torch.zeros(base.out_features, rank))
+        nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5.0))
+
+    @property
+    def weight(self) -> Tensor:
+        """Expose frozen base weight for dtype/shape inspection."""
+        return self.base.weight
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Compute ``base(x) + scale * (x @ A^T @ B^T)``."""
+        return self.base(x) + F.linear(F.linear(x, self.lora_a), self.lora_b) * self.scale
+
+
+def inject_lora(
+    model: nn.Module,
+    *,
+    rank: int = 8,
+    alpha: float = 16.0,
+    min_features: int = 64,
+) -> list[str]:
+    """Freeze ``model`` and wrap eligible backbone/condition ``nn.Linear`` layers with LoRA."""
+    for p in model.parameters():
+        p.requires_grad = False
+    replaced: list[str] = []
+    for mod_name, module in list(model.named_modules()):
+        for child_name, child in list(module.named_children()):
+            if (
+                isinstance(child, nn.Linear)
+                and not isinstance(child, LoRALinear)
+                and child.in_features >= min_features
+                and child.out_features >= min_features
+            ):
+                full_name = f"{mod_name}.{child_name}" if mod_name else child_name
+                setattr(module, child_name, LoRALinear(child, rank=rank, alpha=alpha))
+                replaced.append(full_name)
+    return replaced
+
+
+def extract_lora_state_dict(model: nn.Module) -> dict[str, Tensor]:
+    """Extract only trainable LoRA adapter parameters for tiny ~1-3 MB adapter saving."""
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in model.state_dict().items()
+        if "lora_a" in k or "lora_b" in k
+    }

@@ -59,7 +59,8 @@ def pull_arch_from_hf(
         return False
 
     local_step = _read_local_step(out_dir)
-    with tempfile.TemporaryDirectory(prefix=f"vp2_hf_pull_{arch}_") as tmp:
+    safe_prefix = arch.replace("/", "_")
+    with tempfile.TemporaryDirectory(prefix=f"vp2_hf_pull_{safe_prefix}_") as tmp:
         try:
             dl_root = Path(
                 snapshot_download(
@@ -143,8 +144,9 @@ class HFCheckpointSyncer:
     def _upload_snapshot(self, step: int) -> None:
         if not self._ensure_repo():
             return
-        with tempfile.TemporaryDirectory(prefix=f"vp2_hf_push_{self.arch}_") as tmp:
-            stage = Path(tmp) / self.arch
+        safe_prefix = self.arch.replace("/", "_")
+        with tempfile.TemporaryDirectory(prefix=f"vp2_hf_push_{safe_prefix}_") as tmp:
+            stage = Path(tmp) / "stage"
             stage.mkdir(parents=True, exist_ok=True)
             for sub in ("checkpoints", "tb", "samples"):
                 src = self.out_dir / sub

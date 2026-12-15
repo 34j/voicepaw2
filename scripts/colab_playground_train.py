@@ -579,8 +579,10 @@ def _run_worker(
             _restore_arch_checkpoints(session_name, local_out_dir, remaining, worker, cp_bin)
 
         # 4) Build bash training script with strict flock single-instance guard
+        hf_subdir_flag = f"--hf-subdir {args.hf_subdir} " if args.hf_subdir else ""
         hf_flags = (
-            f"--hf-repo {args.hf_repo} {'--hf-private' if args.hf_private else '--no-hf-private'} "
+            f"--hf-repo {args.hf_repo} {hf_subdir_flag}"
+            f"{'--hf-private' if args.hf_private else '--no-hf-private'} "
             if args.hf_repo
             else ""
         )
@@ -590,6 +592,7 @@ def _run_worker(
             f"--output-dir /content/runs/voicepaw2 "
             f"--arch {arch} "
             f"--content-model {args.content_model} "
+            f"--f0-backend {args.f0_backend} "
             f"--max-steps {args.steps_per_arch} "
             f"--batch-size {args.batch_size} "
             f"{'--auto-batch-size' if args.auto_batch_size else '--no-auto-batch-size'} "
@@ -605,7 +608,7 @@ def _run_worker(
         ]
         train_block = "\n".join(train_lines)
         mlflow_extra = "mlflow" if args.logger in {"mlflow", "both"} else ""
-        extra_pkgs = " ".join(p for p in ["transformers", mlflow_extra] if p)
+        extra_pkgs = " ".join(p for p in ["transformers", "'swift-f0[audio]'", mlflow_extra] if p)
 
         remote_bash = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -626,8 +629,8 @@ if [ ! -f /content/data/genshin_ja/manifest.json ]; then
   echo "[remote:{worker}] Preparing curated Genshin Japanese dataset (preset={args.preset})..."
   voicepaw2 prepare --output-dir /content/data/genshin_ja --preset {args.preset} --max-clips-per-speaker {args.max_clips_per_speaker} --cleanup-zips
 fi
-echo "[remote:{worker}] Ensuring BigVGAN-v2 mel + {args.content_model} feature cache..."
-voicepaw2 cache --data-dir /content/data/genshin_ja --content-model {args.content_model}
+echo "[remote:{worker}] Ensuring BigVGAN-v2 mel + {args.content_model} + {args.f0_backend} feature cache..."
+voicepaw2 cache --data-dir /content/data/genshin_ja --content-model {args.content_model} --f0-backend {args.f0_backend}
 {train_block}
 echo "WORKER_DONE::{session_name}"
 """
@@ -767,7 +770,7 @@ def main() -> None:
     parser.add_argument(
         "--workers",
         default=(
-            "A100:voicepaw2-a100:deltanet_meanflow;L4:voicepaw2-l4:rwkv7_resflow,convnext_snake_cfm"
+            "A100:voicepaw2-a100:zipformer_mhc;L4:voicepaw2-l4:deltaproduct_mhc,rwkv7_convnext_snake"
         ),
         help="Semicolon-separated HW:SESSION:ARCH1,ARCH2 worker specs.",
     )
@@ -778,12 +781,13 @@ def main() -> None:
     parser.add_argument("--steps-per-arch", type=int, default=50_000)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--max-batch-size", type=int, default=128)
-    parser.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
+    parser.add_argument("--optimizer", choices=["normuon", "muon", "adamw"], default="normuon")
     parser.add_argument(
         "--content-model",
-        default="facebook/w2v-bert-2.0",
-        help="Permissive Hugging Face speech content encoder (e.g. facebook/w2v-bert-2.0 [MIT] or prj-beatrice/japanese-hubert-base-phoneme-ctc-v4 [Apache-2.0]).",
+        default="prj-beatrice/japanese-hubert-base-phoneme-ctc-v4",
+        help="Permissive Hugging Face speech content encoder (default: Apache-2.0 Japanese HuBERT CTC).",
     )
+    parser.add_argument("--f0-backend", choices=["swiftf0", "yin"], default="swiftf0")
     parser.add_argument(
         "--auto-batch-size",
         action=argparse.BooleanOptionalAction,
@@ -804,6 +808,11 @@ def main() -> None:
         "--hf-repo",
         default="437aewuh/voicepaw2-checkpoints",
         help="HF Hub model repo for autonomous remote checkpoint save/resume (PC-off safe).",
+    )
+    parser.add_argument(
+        "--hf-subdir",
+        default=None,
+        help="Optional HF Hub subfolder prefix (e.g. shootout_v3) to isolate experiment runs.",
     )
     parser.add_argument(
         "--hf-private",

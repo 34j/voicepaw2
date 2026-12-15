@@ -1,16 +1,23 @@
-"""2026 Zero-GAN Residual MeanFlow / Shortcut Flow Matching VC Architectures.
+"""2026 Zero-GAN Improved MeanFlow VC Architectures with Orthogonal User Controls.
 
 All three models operate in exact BigVGAN-v2 100-band 24 kHz normalized log-mel space
 and combine:
-1. Tight anti-manliness Content Bottleneck (utterance InstanceNorm + 64-d Tanh + noise)
-2. Register-aware target anime speaker conditioning with 12% CFG dropout
-3. Deterministic Base Mel Head (L1-anchored — intelligible anime voice by ~2,000 steps!)
-4. Residual Shortcut / MeanFlow Velocity Estimator (1-step realtime OR 4-step studio!)
+1. Orthogonal anti-manliness Content + Prosody + F0-Aware Timbre Adaptor (YingMusic-SVC)
+   with independent condition dropout for live user adherence sliders:
+   ``pitch_adherence``, ``breathiness_adherence``, ``timbre_strength``, ``formant_cuteness``.
+2. Improved MeanFlow (iMF, CVPR 2026) v-loss reparameterized by average velocity u(z_t, t, d)
+   via stop-grad directional derivative — eliminates target drift and supports 1-step realtime
+   or 4..8-step studio generation with CFG-Zero*.
+3. Energy-Balanced Rectified Flow weighting (YingMusic-SVC) + Clean-x1 Differential-Mel
+   (delta & delta-delta) + Dispersive Loss (Wang & He 2025).
 
-Distinct 2026 Backbones:
-- ``deltanet_meanflow``: 3:1 Hybrid Gated DeltaNet + Local RoPE Attention + SwiGLU + AdaLN-Zero
-- ``rwkv7_resflow``: RWKV-7 ("Goose") Generalized Delta + xIELU + DyT + AdaLN-Zero
-- ``convnext_snake_cfm``: Multi-scale ConvNeXt-v2 (GRN) U-Net + SnakeBeta + AdaLN-Zero
+Three Genuinely Distinct 2026 Backbones:
+- ``zipformer_mhc``: Multi-scale U-Net Zipformer (DoubleSwish + ConvModule + RoPE Value-Residual
+  Attention) + DeepSeek mHC (Manifold-Constrained Hyper-Connections)
+- ``deltaproduct_mhc``: 3:1 Hybrid DeltaProduct (n_h=2 Householder Gated DeltaNet) + Local RoPE
+  Value-Residual Attention + DeepSeek mHC + SwiGLU
+- ``rwkv7_convnext_snake``: O(1) Streaming RWKV-7 ("Goose") + ConvNeXt-v2 (GRN) SnakeBeta
+  + DyT + xIELU
 """
 
 from __future__ import annotations
@@ -29,30 +36,34 @@ from voicepaw2.vocoder import BIGVGAN_N_MELS, denormalize_mel, normalize_mel
 from .blocks import (
     XIELUFFN,
     AdaLNZeroMod,
-    ChunkedGatedDeltaNet,
     ConvNeXtV2SnakeBlock,
+    DeltaProductLayer,
+    DoubleSwishFFN,
     DyT,
+    FSQBottleneck,
     LocalRoPEAttention,
+    ManifoldHyperConnection,
     RMSNorm,
     RWKV7TimeMix,
     SwiGLUFFN,
+    ZipformerConvModule,
 )
 
 if TYPE_CHECKING:
-    from voicepaw2.config import ArchName
+    from voicepaw2.config import ArchName, BottleneckType
 
 ALL_ARCHS: tuple[ArchName, ...] = (
-    "deltanet_meanflow",
-    "rwkv7_resflow",
-    "convnext_snake_cfm",
+    "zipformer_mhc",
+    "deltaproduct_mhc",
+    "rwkv7_convnext_snake",
 )
 
 
 class SinusoidalScalarEmbedding(nn.Module):
-    """Sinusoidal embedding for continuous flow time ``t`` or shortcut step size ``d``."""
+    """Sinusoidal embedding for continuous flow time ``t`` or interval size ``d``."""
 
     def __init__(self, dim: int) -> None:
-        """Initialize two-layer MLP over Fourier time features."""
+        """Initialize two-layer MLP over Fourier scalar features."""
         super().__init__()
         self.dim = dim
         self.fc1 = nn.Linear(dim, dim * 2)
@@ -69,14 +80,14 @@ class SinusoidalScalarEmbedding(nn.Module):
         return self.fc2(F.silu(self.fc1(emb)))
 
 
-class ConditionEncoder(nn.Module):
-    """Zero-timbre-leakage Content + Prosody + Register-Aware Anime Speaker Conditioner.
+class OrthogonalConditionEncoder(nn.Module):
+    """Orthogonal Anti-Manliness Content + Prosody + F0-Aware Anime Timbre Conditioner.
 
-    - Utterance-level Channel InstanceNorm + 64-dim Tanh bottleneck strips static male
-      timbre from WavLM features while preserving frame-level Japanese phonetics & breaths.
-    - Expressive prosody bus ``[log_f0, uv, rms, hnr, flux]`` preserves pitch bends,
-      whispers, vibrato, and attack dynamics.
-    - Register-aware speaker embedding supports 12% Classifier-Free Guidance dropout.
+    - Supports both calibrated one(few-shot)-to-one normalized content AND raw any-to-one content.
+    - Independent condition dropout on speaker (12%), F0/pitch (12%), and HNR/breathiness (10%)
+      enables live user-preference adherence sliders at inference with zero retraining!
+    - F0-Aware Timbre Adaptor (YingMusic-SVC): dynamically adjusts anime timbre across registers
+      (warm low speech -> sparkling 700 Hz anime squeals).
     """
 
     def __init__(
@@ -86,41 +97,57 @@ class ConditionEncoder(nn.Module):
         *,
         content_in_dim: int = DEFAULT_CONTENT_DIM,
         bottleneck_dim: int = 64,
+        bottleneck_type: BottleneckType = "tanh",
         speaker_dim: int = 128,
-        cfg_drop_prob: float = 0.12,
+        drop_spk_prob: float = 0.12,
+        drop_f0_prob: float = 0.12,
+        drop_breath_prob: float = 0.10,
         content_noise_std: float = 0.06,
     ) -> None:
-        """Initialize bottleneck projections, speaker register MLP, and CFG null token."""
+        """Initialize anti-manliness bottleneck, F0-aware timbre adaptor & base mel head."""
         super().__init__()
-        self.cfg_drop_prob = cfg_drop_prob
+        self.drop_spk_prob = drop_spk_prob
+        self.drop_f0_prob = drop_f0_prob
+        self.drop_breath_prob = drop_breath_prob
         self.content_noise_std = content_noise_std
+        self.bottleneck_type = bottleneck_type
 
-        self.content_in_norm = nn.InstanceNorm1d(content_in_dim, affine=False)
+        self.content_in_norm = RMSNorm(content_in_dim)
         self.content_bn = nn.Sequential(
             nn.Conv1d(content_in_dim, 192, kernel_size=1),
             nn.SiLU(),
             nn.Conv1d(192, bottleneck_dim, kernel_size=1),
             nn.Tanh(),
         )
+        self.fsq: FSQBottleneck | None = (
+            FSQBottleneck(bottleneck_dim) if bottleneck_type == "fsq" else None
+        )
         self.content_out = nn.Conv1d(bottleneck_dim, model_dim, kernel_size=3, padding=1)
 
-        # Prosody bus: [log_f0_norm, uv, rms, hnr, flux] -> model_dim
-        self.prosody_proj = nn.Sequential(
-            nn.Conv1d(5, model_dim // 2, kernel_size=3, padding=1),
+        # Orthogonal prosody projections: pitch [log_f0, uv] and expression [rms, hnr, flux]
+        self.pitch_proj = nn.Sequential(
+            nn.Conv1d(2, model_dim // 2, kernel_size=3, padding=1),
+            nn.SiLU(),
+            nn.Conv1d(model_dim // 2, model_dim, kernel_size=1),
+        )
+        self.expr_proj = nn.Sequential(
+            nn.Conv1d(3, model_dim // 2, kernel_size=3, padding=1),
             nn.SiLU(),
             nn.Conv1d(model_dim // 2, model_dim, kernel_size=1),
         )
 
-        # Register-aware anime speaker embedding: (speaker_emb + prosody) -> model_dim
+        # Global speaker embedding + F0-Aware Timbre Adaptor (YingMusic-SVC)
         self.spk_emb = nn.Embedding(num_speakers, speaker_dim)
         self.null_spk = nn.Parameter(torch.zeros(1, speaker_dim))
-        self.register_mlp = nn.Sequential(
-            nn.Conv1d(speaker_dim + 5, model_dim, kernel_size=1),
+        self.global_spk_proj = nn.Linear(speaker_dim, model_dim)
+        self.f0_timbre_adaptor = nn.Sequential(
+            nn.Conv1d(speaker_dim + 4, model_dim, kernel_size=1),
             nn.SiLU(),
             nn.Conv1d(model_dim, model_dim, kernel_size=3, padding=1),
             nn.SiLU(),
             nn.Conv1d(model_dim, model_dim, kernel_size=1),
         )
+        self.f0_timbre_alpha = nn.Parameter(torch.tensor(0.25))
 
         # Fast deterministic base mel predictor (warm-starts the residual flow!)
         self.base_head = nn.Sequential(
@@ -141,87 +168,245 @@ class ConditionEncoder(nn.Module):
         hnr: Tensor,
         flux: Tensor,
         speaker_id: Tensor,
-        force_uncond: bool = False,
+        force_uncond_spk: bool = False,
+        pitch_adherence: float = 1.0,
+        breathiness_adherence: float = 1.0,
+        formant_cuteness: float = 0.0,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Return ``(frame_cond (B,T,D), register_cond (B,T,D), mel_base_norm (B,100,T))``."""
+        """Return ``(frame_cond (B,T,D), reg_cond (B,T,D), mel_base_norm (B,100,T))``."""
         bsz, _, n_frames = content.shape
 
         # 1) Anti-manliness content bottleneck
-        c_norm = self.content_in_norm(content.float()).to(content.dtype)
+        c_norm = self.content_in_norm(content.transpose(1, 2)).transpose(1, 2)
         bn = self.content_bn(c_norm)
+        if self.fsq is not None:
+            bn = self.fsq(bn)
         if self.training and self.content_noise_std > 0.0:
             bn = bn + torch.randn_like(bn) * self.content_noise_std
-            # Random channel dropout (10%) discourages overfitting to residual speaker dims
             ch_mask = (torch.rand(bsz, bn.shape[1], 1, device=bn.device) > 0.10).to(bn.dtype)
             bn = bn * ch_mask
         c_feat = self.content_out(bn)  # (B, D, T)
 
-        # 2) Clean expressive prosody bus
+        # 2) Orthogonal pitch & breathiness/expression buses with independent dropout
         log_f0 = torch.where(
             target_f0 > 1.0,
             (torch.log(target_f0.clamp_min(1.0)) - math.log(260.0)) / 0.6,
             torch.zeros_like(target_f0),
         )
-        prosody = torch.cat([log_f0, uv, rms, hnr, flux], dim=1)  # (B, 5, T)
-        p_feat = self.prosody_proj(prosody)
+        if self.training and self.drop_f0_prob > 0.0:
+            keep_f0 = (torch.rand(bsz, 1, 1, device=log_f0.device) >= self.drop_f0_prob).to(
+                log_f0.dtype
+            )
+            pitch_in = torch.cat([log_f0 * keep_f0, uv * keep_f0], dim=1)
+        else:
+            p_scale = max(0.0, min(1.0, float(pitch_adherence)))
+            pitch_in = torch.cat([log_f0 * p_scale, uv * p_scale], dim=1)
 
-        # 3) Register-aware target anime speaker conditioning with CFG dropout
+        if self.training and self.drop_breath_prob > 0.0:
+            keep_br = (torch.rand(bsz, 1, 1, device=hnr.device) >= self.drop_breath_prob).to(
+                hnr.dtype
+            )
+            hnr_in = hnr * keep_br
+        else:
+            b_scale = max(0.0, min(1.0, float(breathiness_adherence)))
+            hnr_in = hnr * b_scale
+
+        p_feat = self.pitch_proj(pitch_in)
+        e_feat = self.expr_proj(torch.cat([rms, hnr_in, flux], dim=1))
+
+        # 3) Global speaker + F0-Aware Timbre Adaptor (YingMusic-SVC) with CFG dropout
         spk = self.spk_emb(speaker_id)  # (B, S)
-        if force_uncond:
+        if force_uncond_spk:
             spk = self.null_spk.expand(bsz, -1)
-        elif self.training and self.cfg_drop_prob > 0.0:
-            keep = (torch.rand(bsz, 1, device=spk.device) >= self.cfg_drop_prob).to(spk.dtype)
-            spk = keep * spk + (1.0 - keep) * self.null_spk
+        elif self.training and self.drop_spk_prob > 0.0:
+            keep_spk = (torch.rand(bsz, 1, device=spk.device) >= self.drop_spk_prob).to(spk.dtype)
+            spk = keep_spk * spk + (1.0 - keep_spk) * self.null_spk
 
+        reg_global = self.global_spk_proj(spk).unsqueeze(-1).expand(bsz, -1, n_frames)
+        # Formant cuteness bias shifts virtual register upward/downward smoothly
+        cute_bias = torch.full_like(log_f0, float(formant_cuteness) * 0.25)
         spk_t = spk.unsqueeze(-1).expand(bsz, -1, n_frames)
-        reg = self.register_mlp(torch.cat([spk_t, prosody], dim=1))  # (B, D, T)
+        adapt_in = torch.cat([spk_t, log_f0 + cute_bias, uv, rms, hnr_in], dim=1)
+        reg_delta = self.f0_timbre_adaptor(adapt_in)
+        reg = reg_global + self.f0_timbre_alpha * reg_delta
 
         # 4) Deterministic base mel in normalized space
-        base_in = torch.cat([c_feat + p_feat, reg], dim=1)
-        mel_base_norm = self.base_head(base_in)  # (B, 100, T)
-
-        frame_cond = (c_feat + p_feat).transpose(1, 2)  # (B, T, D)
-        reg_cond = reg.transpose(1, 2)  # (B, T, D)
-        return frame_cond, reg_cond, mel_base_norm
+        frame_fused = c_feat + p_feat + e_feat
+        mel_base_norm = self.base_head(torch.cat([frame_fused, reg], dim=1))
+        return frame_fused.transpose(1, 2), reg.transpose(1, 2), mel_base_norm
 
 
-class _DeltaNetHybridBlock(nn.Module):
-    """Single block in the 3:1 Gated DeltaNet + Local RoPE Attention hybrid backbone."""
+class _ZipformerMHCBlock(nn.Module):
+    """Zipformer block with RoPE Value-Residual Attention + ConvModule + DoubleSwish + mHC."""
 
-    def __init__(self, dim: int, num_heads: int, *, use_attn: bool) -> None:
+    def __init__(self, dim: int, num_heads: int, num_streams: int = 4) -> None:
         super().__init__()
+        self.norm1 = RMSNorm(dim)
+        self.attn = LocalRoPEAttention(dim, num_heads=num_heads, window=64)
+        self.conv = ZipformerConvModule(dim, kernel_size=7)
+        self.norm2 = RMSNorm(dim)
+        self.ffn = DoubleSwishFFN(dim, mult=3.0)
+        self.adaln = AdaLNZeroMod(dim, dim)
+        self.mhc1 = ManifoldHyperConnection(num_streams=num_streams)
+        self.mhc2 = ManifoldHyperConnection(num_streams=num_streams)
+
+    def forward(
+        self, streams: Tensor, c: Tensor, v_first: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        sh1, sc1, g1, sh2, sc2, g2 = self.adaln(c)
+        x1 = self.mhc1.read_stream(streams)
+        h1_in = self.norm1(x1) * (1.0 + sc1) + sh1
+        attn_out, v = self.attn(h1_in, v_first=v_first)
+        conv_out = self.conv(h1_in)
+        streams = self.mhc1.write_stream(streams, g1 * (attn_out + conv_out))
+
+        x2 = self.mhc2.read_stream(streams)
+        h2 = self.ffn(self.norm2(x2) * (1.0 + sc2) + sh2)
+        streams = self.mhc2.write_stream(streams, g2 * h2)
+        return streams, v
+
+
+class ZipformerMHCBackbone(nn.Module):
+    """2026 Dark-Horse Speech Backbone: Multi-Scale U-Net Zipformer + DeepSeek mHC + ResFormer."""
+
+    def __init__(
+        self, dim: int = 384, num_layers: int = 8, num_heads: int = 8, num_streams: int = 4
+    ) -> None:
+        """Initialize 3-stage (1x -> 2x -> 1x) U-Net Zipformer with 4-stream mHC routing."""
+        super().__init__()
+        self.num_streams = num_streams
+        n_fine = max(1, num_layers // 4)
+        n_mid = max(2, num_layers - 2 * n_fine)
+        self.enc_layers = nn.ModuleList([
+            _ZipformerMHCBlock(dim, num_heads, num_streams=num_streams) for _ in range(n_fine)
+        ])
+        self.mid_layers = nn.ModuleList([
+            _ZipformerMHCBlock(dim, num_heads, num_streams=num_streams) for _ in range(n_mid)
+        ])
+        self.dec_layers = nn.ModuleList([
+            _ZipformerMHCBlock(dim, num_heads, num_streams=num_streams) for _ in range(n_fine)
+        ])
+        self.skip_fuse = nn.Linear(dim * 2, dim, bias=False)
+        self.final_norm = RMSNorm(dim)
+
+    def _downsample(self, x: Tensor) -> Tensor:
+        # Pool along temporal axis T (handles both 3D (B,T,D) and 4D (B,T,S,D))
+        if x.ndim == 3:
+            t_new = max(1, (x.shape[1] + 1) // 2)
+            return F.interpolate(
+                x.transpose(1, 2), size=t_new, mode="linear", align_corners=False
+            ).transpose(1, 2)
+        bsz, t_len, n_s, dim = x.shape
+        t_new = max(1, (t_len + 1) // 2)
+        flat = x.reshape(bsz, t_len, n_s * dim).transpose(1, 2)
+        pooled = F.interpolate(flat, size=t_new, mode="linear", align_corners=False).transpose(1, 2)
+        return pooled.reshape(bsz, t_new, n_s, dim)
+
+    def _upsample(self, x: Tensor, target_t: int) -> Tensor:
+        bsz, t_len, n_s, dim = x.shape
+        flat = x.reshape(bsz, t_len, n_s * dim).transpose(1, 2)
+        up = F.interpolate(flat, size=target_t, mode="linear", align_corners=False).transpose(1, 2)
+        return up.reshape(bsz, target_t, n_s, dim)
+
+    def forward(self, x: Tensor, c: Tensor) -> tuple[Tensor, Tensor]:
+        """Run multi-scale Zipformer-mHC stack, returning ``(output, mid_hidden)``."""
+        t_orig = x.shape[1]
+        streams = x.unsqueeze(2).expand(-1, -1, self.num_streams, -1).contiguous()
+
+        v_fine: Tensor | None = None
+        for lay in self.enc_layers:
+            streams, v = lay(streams, c, v_first=v_fine)
+            if v_fine is None:
+                v_fine = v
+
+        skip = streams.mean(dim=2)  # (B, T, D)
+        streams_mid = self._downsample(streams)
+        c_mid = self._downsample(c)
+
+        v_mid: Tensor | None = None
+        for lay in self.mid_layers:
+            streams_mid, v = lay(streams_mid, c_mid, v_first=v_mid)
+            if v_mid is None:
+                v_mid = v
+        mid_hidden = streams_mid.mean(dim=2)  # (B, T//2, D) for Dispersive Loss!
+
+        streams_up = self._upsample(streams_mid, t_orig)
+        fused = self.skip_fuse(torch.cat([streams_up.mean(dim=2), skip], dim=-1))
+        streams = streams_up + (fused - streams_up.mean(dim=2)).unsqueeze(2)
+
+        for lay in self.dec_layers:
+            streams, _ = lay(streams, c, v_first=v_fine)
+
+        return self.final_norm(streams.mean(dim=2)), mid_hidden
+
+
+class _DeltaProductMHCBlock(nn.Module):
+    """DeltaProduct (n_h=2) or Local RoPE Value-Residual Attention + SwiGLU + DeepSeek mHC."""
+
+    def __init__(self, dim: int, num_heads: int, *, use_attn: bool, num_streams: int = 4) -> None:
+        super().__init__()
+        self.use_attn = use_attn
         self.norm1 = RMSNorm(dim)
         self.mixer: nn.Module = (
             LocalRoPEAttention(dim, num_heads=num_heads, window=64)
             if use_attn
-            else ChunkedGatedDeltaNet(dim, num_heads=num_heads, chunk_size=32, bidirectional=True)
+            else DeltaProductLayer(
+                dim, num_heads=num_heads, chunk_size=32, num_householder=2, bidirectional=True
+            )
         )
         self.norm2 = RMSNorm(dim)
         self.ffn = SwiGLUFFN(dim, mult=2.67)
         self.adaln = AdaLNZeroMod(dim, dim)
+        self.mhc1 = ManifoldHyperConnection(num_streams=num_streams)
+        self.mhc2 = ManifoldHyperConnection(num_streams=num_streams)
 
-    def forward(self, x: Tensor, c: Tensor) -> Tensor:
+    def forward(
+        self, streams: Tensor, c: Tensor, v_first: Tensor | None = None
+    ) -> tuple[Tensor, Tensor | None]:
         sh1, sc1, g1, sh2, sc2, g2 = self.adaln(c)
-        x = x + g1 * self.mixer(self.norm1(x) * (1.0 + sc1) + sh1)
-        return x + g2 * self.ffn(self.norm2(x) * (1.0 + sc2) + sh2)
+        x1 = self.mhc1.read_stream(streams)
+        h1_in = self.norm1(x1) * (1.0 + sc1) + sh1
+        v_out: Tensor | None = None
+        if isinstance(self.mixer, LocalRoPEAttention):
+            m_out, v_out = self.mixer(h1_in, v_first=v_first)
+        else:
+            m_out = self.mixer(h1_in)
+        streams = self.mhc1.write_stream(streams, g1 * m_out)
+
+        x2 = self.mhc2.read_stream(streams)
+        h2 = self.ffn(self.norm2(x2) * (1.0 + sc2) + sh2)
+        streams = self.mhc2.write_stream(streams, g2 * h2)
+        return streams, v_out
 
 
-class DeltaNetHybridBackbone(nn.Module):
-    """2026 Flagship: 3:1 Hybrid Gated DeltaNet + Local RoPE Attention + SwiGLU + AdaLN-Zero."""
+class DeltaProductMHCBackbone(nn.Module):
+    """2026 Linear-Memory Backbone: 3:1 DeltaProduct (n_h=2) + Local RoPE Attn + DeepSeek mHC."""
 
-    def __init__(self, dim: int = 384, num_layers: int = 8, num_heads: int = 8) -> None:
-        """Initialize 8 layers with 3:1 DeltaNet-to-LocalAttention interleaving."""
+    def __init__(
+        self, dim: int = 384, num_layers: int = 8, num_heads: int = 8, num_streams: int = 4
+    ) -> None:
+        """Initialize 3:1 interleaved DeltaProduct + Local Attention layers with 4-stream mHC."""
         super().__init__()
+        self.num_streams = num_streams
         self.layers = nn.ModuleList([
-            _DeltaNetHybridBlock(dim, num_heads, use_attn=(i % 4 == 3)) for i in range(num_layers)
+            _DeltaProductMHCBlock(dim, num_heads, use_attn=(i % 4 == 3), num_streams=num_streams)
+            for i in range(num_layers)
         ])
         self.final_norm = RMSNorm(dim)
 
-    def forward(self, x: Tensor, c: Tensor) -> Tensor:
-        """Process ``x (B, T, D)`` conditioned on ``c (B, T, D)``."""
-        for layer in self.layers:
-            x = layer(x, c)
-        return self.final_norm(x)
+    def forward(self, x: Tensor, c: Tensor) -> tuple[Tensor, Tensor]:
+        """Run DeltaProduct-mHC stack, returning ``(output, mid_hidden)``."""
+        streams = x.unsqueeze(2).expand(-1, -1, self.num_streams, -1).contiguous()
+        mid_idx = len(self.layers) // 2 - 1
+        mid_hidden = x
+        v_first: Tensor | None = None
+        for idx, lay in enumerate(self.layers):
+            streams, v = lay(streams, c, v_first=v_first)
+            if v is not None and v_first is None:
+                v_first = v
+            if idx == mid_idx:
+                mid_hidden = streams.mean(dim=2)
+        return self.final_norm(streams.mean(dim=2)), mid_hidden
 
 
 class _RWKV7Block(nn.Module):
@@ -241,71 +426,48 @@ class _RWKV7Block(nn.Module):
         return x + g2 * self.chan_mix(self.norm2(x) * (1.0 + sc2) + sh2)
 
 
-class RWKV7Backbone(nn.Module):
-    """2026 O(1) Streaming Backbone: RWKV-7 ('Goose') + xIELU + DyT."""
+class RWKV7ConvNeXtSnakeBackbone(nn.Module):
+    """2026 Streaming+Periodic Backbone: RWKV-7 ('Goose') + ConvNeXt-v2 SnakeBeta + DyT + xIELU."""
 
     def __init__(self, dim: int = 384, num_layers: int = 8, num_heads: int = 8) -> None:
-        """Initialize stacked RWKV-7 + xIELU + DyT layers."""
+        """Initialize interleaved RWKV-7 (global streaming state) + ConvNeXt-v2 SnakeBeta."""
         super().__init__()
-        self.layers = nn.ModuleList([_RWKV7Block(dim, num_heads) for _ in range(num_layers)])
+        dilations = [1, 2, 4, 1]
+        blocks: list[nn.Module] = []
+        for i in range(num_layers):
+            if i % 2 == 0:
+                blocks.append(_RWKV7Block(dim, num_heads))
+            else:
+                d = dilations[(i // 2) % len(dilations)]
+                blocks.append(ConvNeXtV2SnakeBlock(dim, dim, kernel_size=7, dilation=d))
+        self.layers = nn.ModuleList(blocks)
         self.final_norm = DyT(dim)
 
-    def forward(self, x: Tensor, c: Tensor) -> Tensor:
-        """Process ``x (B, T, D)`` with O(1) state-compatible RWKV-7 stack."""
-        for layer in self.layers:
-            x = layer(x, c)
-        return self.final_norm(x)
-
-
-class ConvNeXtSnakeUNetBackbone(nn.Module):
-    """Multi-scale ConvNeXt-v2 (GRN) + SnakeBeta U-Net with long skip connections."""
-
-    def __init__(self, dim: int = 384, num_layers: int = 8) -> None:
-        """Initialize dilated multi-scale ConvNeXt-v2 SnakeBeta encoder-decoder with skips."""
-        super().__init__()
-        half = num_layers // 2
-        dilations = [1, 2, 4, 1]
-        self.enc_blocks = nn.ModuleList([
-            ConvNeXtV2SnakeBlock(dim, dim, kernel_size=7, dilation=dilations[i % len(dilations)])
-            for i in range(half)
-        ])
-        self.dec_blocks = nn.ModuleList([
-            ConvNeXtV2SnakeBlock(dim, dim, kernel_size=7, dilation=dilations[i % len(dilations)])
-            for i in range(half)
-        ])
-        self.skip_projs = nn.ModuleList([nn.Linear(dim * 2, dim, bias=False) for _ in range(half)])
-        self.final_norm = RMSNorm(dim)
-
-    def forward(self, x: Tensor, c: Tensor) -> Tensor:
-        """Run U-Net skip-connected ConvNeXt-v2 SnakeBeta stack on ``(B, T, D)``."""
-        skips: list[Tensor] = []
-        for blk in self.enc_blocks:
-            x = blk(x, c)
-            skips.append(x)
-        for blk, proj, sk in zip(self.dec_blocks, self.skip_projs, reversed(skips), strict=True):
-            x = proj(torch.cat([x, sk], dim=-1))
-            x = blk(x, c)
-        return self.final_norm(x)
+    def forward(self, x: Tensor, c: Tensor) -> tuple[Tensor, Tensor]:
+        """Run interleaved RWKV-7 + ConvNeXt-v2 SnakeBeta stack."""
+        mid_idx = len(self.layers) // 2 - 1
+        mid_hidden = x
+        for idx, lay in enumerate(self.layers):
+            x = lay(x, c)
+            if idx == mid_idx:
+                mid_hidden = x
+        return self.final_norm(x), mid_hidden
 
 
 @dataclass
 class TrainLoss:
-    """Structured loss breakdown returned by ``ResidualMeanFlowVC.compute_loss``."""
+    """Structured loss breakdown returned by ``ImprovedMeanFlowVC.compute_loss``."""
 
     total: Tensor
     base_l1: Tensor
     flow_l1: Tensor
-    shortcut_l1: Tensor
+    imf_l1: Tensor
+    diff_mel: Tensor
+    dispersive: Tensor
 
 
-class ResidualMeanFlowVC(nn.Module):
-    """Unified 2026 Zero-GAN Residual Shortcut / MeanFlow Mel Voice Conversion model.
-
-    Learns:
-    1. Deterministic base mel ``mel_base_norm`` (fast convergence to crisp speech).
-    2. Residual average velocity ``u_theta(z_t, t, d, cond)`` mapping noise ``z_0 ~ N(0, I)``
-       to residual ``x_1 = mel_gt_norm - mel_base_norm.detach()`` in 1..4 steps with CFG!
-    """
+class ImprovedMeanFlowVC(nn.Module):
+    """2026 Zero-GAN Improved MeanFlow (iMF) + Energy-Balanced RFM + Dispersive VC model."""
 
     mel_weights: Tensor
 
@@ -318,38 +480,79 @@ class ResidualMeanFlowVC(nn.Module):
         num_layers: int = 8,
         num_heads: int = 8,
         content_dim: int = DEFAULT_CONTENT_DIM,
+        bottleneck_type: BottleneckType = "tanh",
+        use_imf_jvp: bool = True,
+        energy_balanced_loss: bool = True,
+        dispersive_weight: float = 0.05,
+        diff_mel_weight: float = 0.25,
     ) -> None:
-        """Build selected backbone + ConditionEncoder + Shortcut MeanFlow heads."""
+        """Build selected 2026 backbone + OrthogonalConditionEncoder + iMF velocity head."""
         super().__init__()
         self.arch = arch
         self.model_dim = model_dim
-        self.cond_enc = ConditionEncoder(
+        self.use_imf_jvp = use_imf_jvp
+        self.energy_balanced_loss = energy_balanced_loss
+        self.dispersive_weight = dispersive_weight
+        self.diff_mel_weight = diff_mel_weight
+
+        self.cond_enc = OrthogonalConditionEncoder(
             num_speakers=num_speakers,
             model_dim=model_dim,
             content_in_dim=content_dim,
+            bottleneck_type=bottleneck_type,
         )
         self.t_emb = SinusoidalScalarEmbedding(model_dim)
         self.d_emb = SinusoidalScalarEmbedding(model_dim)
-
-        # Input projection fuses noisy residual z_t + base mel + content/prosody condition
         self.mel_in = nn.Linear(BIGVGAN_N_MELS * 2 + model_dim, model_dim)
 
-        if arch == "deltanet_meanflow":
-            self.backbone: nn.Module = DeltaNetHybridBackbone(model_dim, num_layers, num_heads)
-        elif arch == "rwkv7_resflow":
-            self.backbone = RWKV7Backbone(model_dim, num_layers, num_heads)
-        elif arch == "convnext_snake_cfm":
-            self.backbone = ConvNeXtSnakeUNetBackbone(model_dim, num_layers)
+        if arch == "zipformer_mhc":
+            self.backbone: nn.Module = ZipformerMHCBackbone(model_dim, num_layers, num_heads)
+        elif arch == "deltaproduct_mhc":
+            self.backbone = DeltaProductMHCBackbone(model_dim, num_layers, num_heads)
+        elif arch == "rwkv7_convnext_snake":
+            self.backbone = RWKV7ConvNeXtSnakeBackbone(model_dim, num_layers, num_heads)
         else:
             msg = f"Unknown architecture: {arch}"
             raise ValueError(msg)
 
         self.out_proj = nn.Linear(model_dim, BIGVGAN_N_MELS)
-        # Anime-clarity frequency weighting emphasizing 2-10 kHz sparkle bands
+
+        # Default frequency weighting (upgraded dynamically via set_mel_channel_std!)
         w = torch.ones(BIGVGAN_N_MELS, dtype=torch.float32)
-        w[int(BIGVGAN_N_MELS * 0.42) : int(BIGVGAN_N_MELS * 0.92)] = 1.4
+        g_hi = torch.linspace(0.0, 1.0, BIGVGAN_N_MELS)
+        w = w * (1.0 + 0.6 * g_hi.pow(1.5))
         w /= w.mean()
         self.register_buffer("mel_weights", w.view(1, BIGVGAN_N_MELS, 1), persistent=False)
+
+    def set_mel_channel_std(self, mel_std: Tensor) -> None:
+        """Configure YingMusic-SVC Energy-Balanced frequency weights ``(1/sigma_c^0.5) * g(c)``."""
+        if not self.energy_balanced_loss:
+            return
+        sigma = mel_std.detach().float().to(self.mel_weights.device).clamp(0.5, 6.0)
+        inv_s = sigma.rsqrt()
+        g_hi = torch.linspace(0.0, 1.0, BIGVGAN_N_MELS, device=sigma.device)
+        w = inv_s * (1.0 + 0.6 * g_hi.pow(1.5))
+        w /= w.mean()
+        self.mel_weights.copy_(w.view(1, BIGVGAN_N_MELS, 1))
+
+    def predict_velocity_with_hidden(
+        self,
+        z_t: Tensor,
+        t: Tensor,
+        d: Tensor,
+        *,
+        frame_cond: Tensor,
+        reg_cond: Tensor,
+        mel_base_norm: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Predict average velocity ``u(z_t, t, d, cond)`` and mid-layer hidden features."""
+        z_t_last = z_t.transpose(1, 2)  # (B, T, 100)
+        base_last = mel_base_norm.detach().transpose(1, 2)  # (B, T, 100)
+        x = self.mel_in(torch.cat([z_t_last, base_last, frame_cond], dim=-1))
+        td = (self.t_emb(t) + self.d_emb(d)).unsqueeze(1)  # (B, 1, D)
+        c = reg_cond + td
+        h, mid_h = self.backbone(x, c)
+        return self.out_proj(h).transpose(1, 2), mid_h
 
     def predict_velocity(
         self,
@@ -362,13 +565,21 @@ class ResidualMeanFlowVC(nn.Module):
         mel_base_norm: Tensor,
     ) -> Tensor:
         """Predict average velocity ``u(z_t, t, d, cond)`` in ``(B, 100, T)``."""
-        z_t_last = z_t.transpose(1, 2)  # (B, T, 100)
-        base_last = mel_base_norm.detach().transpose(1, 2)  # (B, T, 100)
-        x = self.mel_in(torch.cat([z_t_last, base_last, frame_cond], dim=-1))
-        td = (self.t_emb(t) + self.d_emb(d)).unsqueeze(1)  # (B, 1, D)
-        c = reg_cond + td
-        h = self.backbone(x, c)
-        return self.out_proj(h).transpose(1, 2)  # (B, 100, T)
+        u, _ = self.predict_velocity_with_hidden(
+            z_t, t, d, frame_cond=frame_cond, reg_cond=reg_cond, mel_base_norm=mel_base_norm
+        )
+        return u
+
+    @staticmethod
+    def _dispersive_loss(mid_h: Tensor, temp: float = 0.5) -> Tensor:
+        """Wang & He (2025) zero-parameter Dispersive Loss on pooled hidden representations."""
+        bsz = mid_h.shape[0]
+        if bsz < 2:
+            return mid_h.new_zeros((), dtype=torch.float32)
+        pooled = F.normalize(mid_h.float().mean(dim=1), dim=-1)  # (B, D)
+        dist_sq = torch.cdist(pooled, pooled, p=2).pow(2)  # (B, B)
+        # Strictly positive bounded InfoNCE repulsion: lower when batch representations spread out
+        return torch.log(torch.exp(-dist_sq / temp).mean().clamp_min(1e-8)) + math.log(float(bsz))
 
     def compute_loss(
         self,
@@ -381,10 +592,10 @@ class ResidualMeanFlowVC(nn.Module):
         hnr: Tensor,
         flux: Tensor,
         speaker_id: Tensor,
-        ema_model: ResidualMeanFlowVC | None = None,
-        shortcut_frac: float = 0.25,
+        ema_model: ImprovedMeanFlowVC | None = None,
+        imf_frac: float = 0.35,
     ) -> TrainLoss:
-        """Compute pure Zero-GAN Residual Shortcut / MeanFlow training loss."""
+        """Compute Zero-GAN Improved MeanFlow + Energy-Balanced RFM + Diff-Mel + Dispersive loss."""
         bsz = mel_gt.shape[0]
         device = mel_gt.device
         mel_gt_norm = normalize_mel(mel_gt.float())
@@ -399,28 +610,27 @@ class ResidualMeanFlowVC(nn.Module):
             speaker_id=speaker_id,
         )
 
-        # 1) Deterministic base mel loss (clarity-weighted L1 — fast convergence!)
+        # 1) Energy-balanced deterministic base mel loss
         mel_w = self.mel_weights.to(device=device, dtype=torch.float32)
         base_l1 = (torch.abs(mel_base_norm.float() - mel_gt_norm) * mel_w).mean()
 
-        # Target residual x_1 = clean mel - detached base mel
+        # Residual target x1 = clean mel - detached base mel; noise x0 ~ N(0, I)
         x1 = (mel_gt_norm - mel_base_norm.detach().float()).to(mel_base_norm.dtype)
         x0 = torch.randn_like(x1)
+        v_gt_all = (x1 - x0).float()
 
-        # Split batch into 75% exact Rectified Flow (d=0) + 25% Shortcut MeanFlow consistency (d>0)
-        n_short = int(bsz * shortcut_frac) if (ema_model is not None and bsz >= 4) else 0
-        n_flow = bsz - n_short
+        use_imf = self.use_imf_jvp and ema_model is not None and bsz >= 4
+        n_imf = int(bsz * imf_frac) if use_imf else 0
+        n_flow = bsz - n_imf
 
-        # --- Flow Matching slice (Logit-Normal t sampling for faster formant convergence) ---
-        u_norm = torch.randn(n_flow, device=device)
-        t_flow = torch.sigmoid(u_norm).clamp(1e-3, 1.0 - 1e-3)
+        # --- Slice A: Instantaneous Rectified Flow (d=0, Logit-Normal t sampling) ---
+        t_flow = torch.sigmoid(torch.randn(n_flow, device=device)).clamp(1e-3, 1.0 - 1e-3)
         d_flow = torch.zeros(n_flow, device=device)
-        t_b = t_flow.view(n_flow, 1, 1).to(x1.dtype)
-        z_t_flow = (1.0 - t_b) * x0[:n_flow] + t_b * x1[:n_flow]
-        v_target = (x1[:n_flow] - x0[:n_flow]).float()
+        t_fb = t_flow.view(n_flow, 1, 1).to(x1.dtype)
+        z_flow = (1.0 - t_fb) * x0[:n_flow] + t_fb * x1[:n_flow]
 
-        v_pred = self.predict_velocity(
-            z_t_flow,
+        v_pred, mid_h = self.predict_velocity_with_hidden(
+            z_flow,
             t_flow,
             d_flow,
             frame_cond=frame_cond[:n_flow],
@@ -428,59 +638,90 @@ class ResidualMeanFlowVC(nn.Module):
             mel_base_norm=mel_base_norm[:n_flow],
         )
         flow_l1 = (
-            F.smooth_l1_loss(v_pred.float(), v_target, reduction="none", beta=0.5) * mel_w
+            F.smooth_l1_loss(v_pred.float(), v_gt_all[:n_flow], reduction="none", beta=0.5) * mel_w
         ).mean()
 
-        # --- Shortcut / MeanFlow self-consistency slice (enables 1-NFE & 4-NFE!) ---
-        shortcut_l1 = flow_l1.new_zeros(())
-        if n_short > 0 and ema_model is not None:
-            # Sample dyadic step sizes d in {1/8, 1/4, 1/2, 1.0}
-            d_choices = torch.tensor([0.125, 0.25, 0.5, 1.0], device=device)
-            d_idx = torch.randint(0, len(d_choices), (n_short,), device=device)
-            d_short = d_choices[d_idx]
-            half_d = 0.5 * d_short
-            # Sample valid t in [0, 1 - d]
-            t_short = torch.rand(n_short, device=device) * (1.0 - d_short).clamp_min(1e-4)
+        # Clean-x1 Differential-Mel (delta & delta-delta) auxiliary loss on recovered x1_hat!
+        diff_mel = flow_l1.new_zeros(())
+        if self.diff_mel_weight > 0.0 and mel_gt_norm.shape[-1] >= 4:
+            t_w = t_flow.view(n_flow, 1, 1).pow(2)
+            x1_hat = z_flow.float() + (1.0 - t_flow.view(n_flow, 1, 1)) * v_pred.float()
+            x1_true = x1[:n_flow].float()
+            d1_hat = x1_hat[..., 1:] - x1_hat[..., :-1]
+            d1_true = x1_true[..., 1:] - x1_true[..., :-1]
+            d2_hat = d1_hat[..., 1:] - d1_hat[..., :-1]
+            d2_true = d1_true[..., 1:] - d1_true[..., :-1]
+            loss_d1 = (torch.abs(d1_hat - d1_true) * mel_w * t_w).mean()
+            loss_d2 = (torch.abs(d2_hat - d2_true) * mel_w * t_w).mean()
+            diff_mel = loss_d1 + 0.5 * loss_d2
 
-            t_sb = t_short.view(n_short, 1, 1).to(x1.dtype)
-            z_t_s = (1.0 - t_sb) * x0[n_flow:] + t_sb * x1[n_flow:]
+        # Dispersive Loss on mid-layer flow representations (Wang & He 2025)
+        dispersive = (
+            self._dispersive_loss(mid_h) if self.dispersive_weight > 0.0 else flow_l1.new_zeros(())
+        )
 
-            with torch.no_grad():
-                fc_s = frame_cond[n_flow:].detach()
-                rc_s = reg_cond[n_flow:].detach()
-                mb_s = mel_base_norm[n_flow:].detach()
-                u1 = ema_model.predict_velocity(
-                    z_t_s, t_short, half_d, frame_cond=fc_s, reg_cond=rc_s, mel_base_norm=mb_s
-                )
-                z_mid = z_t_s + half_d.view(n_short, 1, 1).to(z_t_s.dtype) * u1
-                u2 = ema_model.predict_velocity(
-                    z_mid,
-                    (t_short + half_d).clamp_max(1.0),
-                    half_d,
-                    frame_cond=fc_s,
-                    reg_cond=rc_s,
-                    mel_base_norm=mb_s,
-                )
-                u_target = 0.5 * (u1.float() + u2.float())
+        # --- Slice B: Improved MeanFlow (iMF, CVPR 2026) v-loss with u-reparameterization ---
+        # Identity for forward interval [t, t+d] (endpoint s = t+d fixed, dd/dt = -1):
+        #   v(z_t, t) = u(z_t, t, d) - d * d/dt[ u(z_t, t, s - t) ]
+        # Regressing V_theta = u_theta - d * sg(du/dt) against network-agnostic target v_gt = x1-x0
+        # guarantees non-collapsing 1-NFE (t=0, d=1) and 4-NFE (d=0.25) average velocities!
+        imf_l1 = flow_l1.new_zeros(())
+        if n_imf > 0 and ema_model is not None:
+            # Sample interval endpoints 0 <= t < s <= 1 (include 25% pure 1-step t=0, d=1!)
+            d_grid = torch.tensor([0.125, 0.25, 0.5, 1.0], device=device)
+            d_idx = torch.randint(0, len(d_grid), (n_imf,), device=device)
+            d_imf = d_grid[d_idx]
+            t_imf = torch.rand(n_imf, device=device) * (1.0 - d_imf).clamp_min(0.0)
+            t_imf = torch.where(d_imf >= 0.999, torch.zeros_like(t_imf), t_imf)
+
+            t_ib = t_imf.view(n_imf, 1, 1).to(x1.dtype)
+            z_imf = (1.0 - t_ib) * x0[n_flow:] + t_ib * x1[n_flow:]
+            v_imf_gt = v_gt_all[n_flow:]
+
+            fc_s = frame_cond[n_flow:]
+            rc_s = reg_cond[n_flow:]
+            mb_s = mel_base_norm[n_flow:]
 
             u_pred = self.predict_velocity(
-                z_t_s,
-                t_short,
-                d_short,
-                frame_cond=frame_cond[n_flow:],
-                reg_cond=reg_cond[n_flow:],
-                mel_base_norm=mel_base_norm[n_flow:],
+                z_imf, t_imf, d_imf, frame_cond=fc_s, reg_cond=rc_s, mel_base_norm=mb_s
             )
-            shortcut_l1 = (
-                F.smooth_l1_loss(u_pred.float(), u_target, reduction="none", beta=0.5) * mel_w
+
+            # Stop-grad directional derivative along tangent (v_gt, +1, -1) using EMA teacher
+            eps = 2e-3
+            with torch.no_grad():
+                fc_d = fc_s.detach()
+                rc_d = rc_s.detach()
+                mb_d = mb_s.detach()
+                u_base = ema_model.predict_velocity(
+                    z_imf, t_imf, d_imf, frame_cond=fc_d, reg_cond=rc_d, mel_base_norm=mb_d
+                ).float()
+                z_eps = z_imf + (eps * v_imf_gt).to(z_imf.dtype)
+                t_eps = (t_imf + eps).clamp_max(1.0)
+                d_eps = (d_imf - eps).clamp_min(0.0)
+                u_eps = ema_model.predict_velocity(
+                    z_eps, t_eps, d_eps, frame_cond=fc_d, reg_cond=rc_d, mel_base_norm=mb_d
+                ).float()
+                du_dt = ((u_eps - u_base) / eps).clamp(-6.0, 6.0)
+
+            v_reparam = u_pred.float() - d_imf.view(n_imf, 1, 1) * du_dt
+            imf_l1 = (
+                F.smooth_l1_loss(v_reparam, v_imf_gt, reduction="none", beta=0.5) * mel_w
             ).mean()
 
-        total = 1.5 * base_l1 + flow_l1 + 0.5 * shortcut_l1
+        total = (
+            1.5 * base_l1
+            + flow_l1
+            + 0.75 * imf_l1
+            + self.diff_mel_weight * diff_mel
+            + self.dispersive_weight * dispersive
+        )
         return TrainLoss(
             total=total,
             base_l1=base_l1,
             flow_l1=flow_l1,
-            shortcut_l1=shortcut_l1,
+            imf_l1=imf_l1,
+            diff_mel=diff_mel,
+            dispersive=dispersive,
         )
 
     @torch.no_grad()
@@ -496,9 +737,13 @@ class ResidualMeanFlowVC(nn.Module):
         speaker_id: Tensor,
         steps: int = 4,
         cfg_scale: float = 1.75,
+        pitch_adherence: float = 1.0,
+        breathiness_adherence: float = 1.0,
+        formant_cuteness: float = 0.0,
+        cfg_zero_star: bool = True,
         seed: int | None = None,
     ) -> Tensor:
-        """Generate target BigVGAN-v2 log-mel ``(B, 100, T)`` in 1..N Shortcut/MeanFlow steps."""
+        """Generate target BigVGAN-v2 log-mel ``(B, 100, T)`` with CFG-Zero* & live user knobs."""
         bsz, _, n_frames = content.shape
         device = content.device
         fc_cond, rc_cond, base_cond = self.cond_enc(
@@ -509,7 +754,10 @@ class ResidualMeanFlowVC(nn.Module):
             hnr=hnr,
             flux=flux,
             speaker_id=speaker_id,
-            force_uncond=False,
+            force_uncond_spk=False,
+            pitch_adherence=pitch_adherence,
+            breathiness_adherence=breathiness_adherence,
+            formant_cuteness=formant_cuteness,
         )
 
         use_cfg = cfg_scale > 1.001
@@ -522,7 +770,10 @@ class ResidualMeanFlowVC(nn.Module):
                 hnr=hnr,
                 flux=flux,
                 speaker_id=speaker_id,
-                force_uncond=True,
+                force_uncond_spk=True,
+                pitch_adherence=pitch_adherence,
+                breathiness_adherence=breathiness_adherence,
+                formant_cuteness=formant_cuteness,
             )
         else:
             fc_uncond, rc_uncond, base_uncond = fc_cond, rc_cond, base_cond
@@ -554,10 +805,26 @@ class ResidualMeanFlowVC(nn.Module):
                     reg_cond=rc_uncond,
                     mel_base_norm=base_uncond,
                 )
-                u = u_u + cfg_scale * (u_c - u_u)
+                if cfg_zero_star:
+                    # CFG-Zero* (arXiv:2503.18886): optimized projection scale s_t*
+                    uc_f = u_c.float().reshape(bsz, -1)
+                    uu_f = u_u.float().reshape(bsz, -1)
+                    dot = (uc_f * uu_f).sum(dim=-1, keepdim=True)
+                    denom = (uu_f * uu_f).sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                    s_star = (dot / denom).clamp(0.5, 1.5).view(bsz, 1, 1).to(u_c.dtype)
+                    # Suppress guidance overshoot on very first high-noise step when steps >= 4
+                    eff_w = 1.0 if (i == 0 and steps >= 4) else cfg_scale
+                    u = (1.0 - eff_w) * (s_star * u_u) + eff_w * u_c
+                else:
+                    u = u_u + cfg_scale * (u_c - u_u)
             else:
                 u = u_c
             z = z + dt * u
 
         mel_norm = base_cond.float() + z.float()
         return denormalize_mel(mel_norm)
+
+
+# Backwards-compatible aliases
+ConditionEncoder = OrthogonalConditionEncoder
+ResidualMeanFlowVC = ImprovedMeanFlowVC
