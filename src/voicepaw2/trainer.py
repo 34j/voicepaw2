@@ -176,23 +176,30 @@ def _probe_batch_size(
 
     best_bs = cfg.batch_size
     cand = cfg.batch_size
-    while cand <= cfg.max_batch_size:
+    failed_hi: int | None = None
+
+    def _try_bs(
+        bs: int,
+        m: ImprovedMeanFlowVC = probe_model,
+        e: ModelEMA[ImprovedMeanFlowVC] = probe_ema,
+        o: torch.optim.Optimizer = probe_opt,
+    ) -> bool:
         try:
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(device)
             t = cfg.segment_frames
-            mel = torch.randn(cand, 100, t, device=device)
-            content = torch.randn(cand, cfg.content_dim, t, device=device)
-            f0 = torch.full((cand, 1, t), 260.0, device=device)
-            uv = torch.ones(cand, 1, t, device=device)
-            rms = torch.zeros(cand, 1, t, device=device)
-            hnr = torch.full((cand, 1, t), 0.7, device=device)
-            flux = torch.zeros(cand, 1, t, device=device)
-            spk = torch.zeros(cand, dtype=torch.long, device=device)
+            mel = torch.randn(bs, 100, t, device=device)
+            content = torch.randn(bs, cfg.content_dim, t, device=device)
+            f0 = torch.full((bs, 1, t), 260.0, device=device)
+            uv = torch.ones(bs, 1, t, device=device)
+            rms = torch.zeros(bs, 1, t, device=device)
+            hnr = torch.full((bs, 1, t), 0.7, device=device)
+            flux = torch.zeros(bs, 1, t, device=device)
+            spk = torch.zeros(bs, dtype=torch.long, device=device)
 
-            probe_opt.zero_grad(set_to_none=True)
+            o.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_bf16, dtype=torch.bfloat16):
-                losses = probe_model.compute_loss(
+                losses = m.compute_loss(
                     mel_gt=mel,
                     content=content,
                     target_f0=f0,
@@ -201,36 +208,55 @@ def _probe_batch_size(
                     hnr=hnr,
                     flux=flux,
                     speaker_id=spk,
-                    ema_model=probe_ema.shadow,
+                    ema_model=e.shadow,
                 )
             losses.total.backward()
-            probe_opt.step()
+            o.step()
             torch.cuda.synchronize(device)
             peak = torch.cuda.max_memory_allocated(device)
             logger.info(
-                "Auto-batch probe[%s]: bs=%d -> peak %.2f / %.2f GB",
+                "Auto-batch probe[%s]: bs=%d (T=%d) -> peak %.2f / %.2f GB",
                 cfg.arch,
-                cand,
+                bs,
+                t,
                 peak / 1e9,
                 total_vram / 1e9,
             )
-            if peak <= limit_bytes:
-                best_bs = cand
-                if cand * 2 <= cfg.max_batch_size:
-                    cand *= 2
-                elif cand < cfg.max_batch_size:
-                    cand += 16
-                else:
-                    cand = cfg.max_batch_size + 1
-            else:
-                break
         except (torch.cuda.OutOfMemoryError, RuntimeError):
             torch.cuda.empty_cache()
+            return False
+        else:
+            return peak <= limit_bytes
+
+    while cand <= cfg.max_batch_size:
+        if _try_bs(cand):
+            best_bs = cand
+            if cand * 2 <= cfg.max_batch_size:
+                cand *= 2
+            elif cand < cfg.max_batch_size:
+                cand = cfg.max_batch_size
+            else:
+                break
+        else:
+            failed_hi = cand
             break
 
-    del probe_model, probe_ema, probe_opt
+    # Refine midpoint in multiples of 16 when doubling overshoots (e.g. 128 ok, 256 OOM -> 192)
+    if failed_hi is not None and failed_hi - best_bs >= 32:
+        lo, hi = best_bs, failed_hi
+        while hi - lo >= 32:
+            mid = ((lo + hi) // 2 // 16) * 16
+            if mid <= lo:
+                break
+            if _try_bs(mid):
+                best_bs = mid
+                lo = mid
+            else:
+                hi = mid
+
+    del _try_bs, probe_model, probe_ema, probe_opt
     torch.cuda.empty_cache()
-    logger.info("Auto-batch selected bs=%d for %s", best_bs, cfg.arch)
+    logger.info("Auto-batch selected bs=%d for %s (T=%d)", best_bs, cfg.arch, cfg.segment_frames)
     return best_bs
 
 
@@ -478,6 +504,10 @@ def train_model(cfg: TrainConfig) -> Path:
         use_phema=cfg.use_phema,
     )
     ema.shadow.to(device)
+    if cfg.compile_model and device.type == "cuda":
+        accelerator.unwrap_model(model).enable_compile()
+        ema.shadow.enable_compile()
+        logger.info("Enabled torch.compile on %s backbone (zero state_dict overhead).", arch_tag)
 
     vocoder = BigVGANv2Vocoder(use_pretrained=cfg.use_pretrained_vocoder)
     swiftf0_val = SwiftF0Extractor() if cfg.f0_backend == "swiftf0" else None

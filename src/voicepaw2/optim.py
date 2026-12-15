@@ -141,6 +141,12 @@ class NorMuonAdEMAMix(torch.optim.Optimizer):
         beta1, beta2, beta3 = group["betas"]
         alpha_max = float(group.get("ademamix_alpha", 4.0))
         t_alpha = max(1, int(group.get("ademamix_warmup", 2000)))
+
+        # Group active params by (device, dtype, step) for batched _foreach CUDA launches!
+        buckets: dict[
+            tuple[torch.device, torch.dtype, int],
+            tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor]],
+        ] = {}
         for p in group["params"]:
             if p.grad is None:
                 continue
@@ -153,27 +159,46 @@ class NorMuonAdEMAMix(torch.optim.Optimizer):
                 state["exp_avg_sq"] = torch.zeros_like(p)
             state["step"] += 1
             step_n = int(state["step"])
-            m1: Tensor = state["exp_avg"]
-            m2: Tensor = state["exp_avg_slow"]
-            v: Tensor = state["exp_avg_sq"]
+            key = (p.device, p.dtype, step_n)
+            if key not in buckets:
+                buckets[key] = ([], [], [], [], [])
+            ps, gs, m1s, m2s, vs = buckets[key]
+            ps.append(p)
+            gs.append(g)
+            m1s.append(state["exp_avg"])
+            m2s.append(state["exp_avg_slow"])
+            vs.append(state["exp_avg_sq"])
 
+        for (_, _, step_n), (ps, gs, m1s, m2s, vs) in buckets.items():
             alpha_t = alpha_max * min(1.0, step_n / float(t_alpha))
-            m1.mul_(beta1).add_(g, alpha=1.0 - beta1)
-            m2.mul_(beta3).add_(g, alpha=1.0 - beta3)
-            v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+            torch._foreach_mul_(m1s, beta1)
+            torch._foreach_add_(m1s, gs, alpha=1.0 - beta1)
+            torch._foreach_mul_(m2s, beta3)
+            torch._foreach_add_(m2s, gs, alpha=1.0 - beta3)
+            torch._foreach_mul_(vs, beta2)
+            torch._foreach_addcmul_(vs, gs, gs, value=1.0 - beta2)
 
             bc1 = 1.0 - beta1**step_n
             bc2 = 1.0 - beta2**step_n
-            denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
-            combined = (m1 / bc1) + alpha_t * m2
-            upd = combined / denom
+            denoms = torch._foreach_sqrt(vs)
+            torch._foreach_div_(denoms, math.sqrt(bc2))
+            torch._foreach_add_(denoms, eps)
+
+            combined = torch._foreach_div(m1s, bc1)
+            if alpha_t > 0.0:
+                torch._foreach_add_(combined, m2s, alpha=alpha_t)
+            upds = torch._foreach_div(combined, denoms)
+
             if cautious:
-                mask = (upd * g > 0).to(upd.dtype)
-                upd = upd * mask / mask.mean().clamp_min(1e-3)
+                cautious_upds: list[Tensor] = []
+                for upd, g in zip(upds, gs, strict=True):
+                    mask = (upd * g > 0).to(upd.dtype)
+                    cautious_upds.append(upd * mask / mask.mean().clamp_min(1e-3))
+                upds = cautious_upds
 
             if wd > 0.0:
-                p.mul_(1.0 - lr * wd)
-            p.add_(upd, alpha=-lr)
+                torch._foreach_mul_(ps, 1.0 - lr * wd)
+            torch._foreach_add_(ps, upds, alpha=-lr)
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:

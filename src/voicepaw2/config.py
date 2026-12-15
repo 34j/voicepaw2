@@ -43,8 +43,9 @@ class TrainConfig:
     segment_frames: int = 192
     batch_size: int = 32
     auto_batch_size: bool = False
-    max_batch_size: int = 128
-    target_vram_fraction: float = 0.78
+    max_batch_size: int = 256
+    target_vram_fraction: float = 0.84
+    compile_model: bool = False
     num_workers: int = 4
     max_steps: int = 50_000
     warmup_steps: int = 1000

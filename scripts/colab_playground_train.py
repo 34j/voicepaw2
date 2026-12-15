@@ -603,9 +603,11 @@ def _run_worker(
             f"--content-model {args.content_model} "
             f"--f0-backend {args.f0_backend} "
             f"--max-steps {args.steps_per_arch} "
+            f"--segment-frames {args.segment_frames} "
             f"--batch-size {args.batch_size} "
             f"{'--auto-batch-size' if args.auto_batch_size else '--no-auto-batch-size'} "
             f"--max-batch-size {args.max_batch_size} "
+            f"{'--compile-model' if args.compile_model else '--no-compile-model'} "
             f"--optimizer {args.optimizer} "
             f"--save-every {args.save_every} "
             f"--val-every {args.val_every} "
@@ -802,8 +804,14 @@ def main() -> None:
         "--preset", choices=["compact", "balanced", "full_anime"], default="balanced"
     )
     parser.add_argument("--steps-per-arch", type=int, default=50_000)
+    parser.add_argument("--segment-frames", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--max-batch-size", type=int, default=128)
+    parser.add_argument("--max-batch-size", type=int, default=256)
+    parser.add_argument(
+        "--compile-model",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--optimizer", choices=["normuon", "muon", "adamw"], default="normuon")
     parser.add_argument(
         "--content-model",

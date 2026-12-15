@@ -535,6 +535,11 @@ class ImprovedMeanFlowVC(nn.Module):
         w /= w.mean()
         self.mel_weights.copy_(w.view(1, BIGVGAN_N_MELS, 1))
 
+    def enable_compile(self) -> None:
+        """Compile the hot velocity backbone without mutating ``state_dict`` module keys."""
+        if self.__dict__.get("_compiled_backbone") is None:
+            self.__dict__["_compiled_backbone"] = torch.compile(self.backbone, dynamic=True)
+
     def predict_velocity_with_hidden(
         self,
         z_t: Tensor,
@@ -551,7 +556,9 @@ class ImprovedMeanFlowVC(nn.Module):
         x = self.mel_in(torch.cat([z_t_last, base_last, frame_cond], dim=-1))
         td = (self.t_emb(t) + self.d_emb(d)).unsqueeze(1)  # (B, 1, D)
         c = reg_cond + td
-        h, mid_h = self.backbone(x, c)
+        compiled = self.__dict__.get("_compiled_backbone")
+        backbone_fn = compiled if compiled is not None else self.backbone
+        h, mid_h = backbone_fn(x, c)
         return self.out_proj(h).transpose(1, 2), mid_h
 
     def predict_velocity(
