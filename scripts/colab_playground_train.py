@@ -810,7 +810,7 @@ def main() -> None:
     parser.add_argument(
         "--compile-model",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
     )
     parser.add_argument("--optimizer", choices=["normuon", "muon", "adamw"], default="normuon")
     parser.add_argument(
