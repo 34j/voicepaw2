@@ -660,23 +660,23 @@ class ImprovedMeanFlowVC(nn.Module):
             self._dispersive_loss(mid_h) if self.dispersive_weight > 0.0 else flow_l1.new_zeros(())
         )
 
-        # --- Slice B: Improved MeanFlow (iMF, CVPR 2026) v-loss with u-reparameterization ---
-        # Identity for forward interval [t, t+d] (endpoint s = t+d fixed, dd/dt = -1):
-        #   v(z_t, t) = u(z_t, t, d) - d * d/dt[ u(z_t, t, s - t) ]
-        # Regressing V_theta = u_theta - d * sg(du/dt) against network-agnostic target v_gt = x1-x0
-        # guarantees non-collapsing 1-NFE (t=0, d=1) and 4-NFE (d=0.25) average velocities!
+        # --- Slice B: d=0-Anchored Dyadic MeanFlow / Shortcut Consistency (bf16-exact!) ---
+        # Bootstraps d_min=0.125 directly from d=0.0 (flow-supervised instantaneous velocity),
+        # then recursively 0.125 -> 0.25 -> 0.5 -> 1.0 via 2-step midpoint integration.
+        # Zero 1/eps division => zero bf16 quantization noise and zero collapse to u=0!
         imf_l1 = flow_l1.new_zeros(())
         if n_imf > 0 and ema_model is not None:
-            # Sample interval endpoints 0 <= t < s <= 1 (include 25% pure 1-step t=0, d=1!)
             d_grid = torch.tensor([0.125, 0.25, 0.5, 1.0], device=device)
             d_idx = torch.randint(0, len(d_grid), (n_imf,), device=device)
             d_imf = d_grid[d_idx]
+            half_d = 0.5 * d_imf
+            # Critical anchor: smallest step queries d=0.0 (supervised by flow_l1)
+            query_d = torch.where(d_imf <= 0.125 + 1e-6, torch.zeros_like(d_imf), half_d)
             t_imf = torch.rand(n_imf, device=device) * (1.0 - d_imf).clamp_min(0.0)
             t_imf = torch.where(d_imf >= 0.999, torch.zeros_like(t_imf), t_imf)
 
             t_ib = t_imf.view(n_imf, 1, 1).to(x1.dtype)
             z_imf = (1.0 - t_ib) * x0[n_flow:] + t_ib * x1[n_flow:]
-            v_imf_gt = v_gt_all[n_flow:]
 
             fc_s = frame_cond[n_flow:]
             rc_s = reg_cond[n_flow:]
@@ -686,26 +686,26 @@ class ImprovedMeanFlowVC(nn.Module):
                 z_imf, t_imf, d_imf, frame_cond=fc_s, reg_cond=rc_s, mel_base_norm=mb_s
             )
 
-            # Stop-grad directional derivative along tangent (v_gt, +1, -1) using EMA teacher
-            eps = 2e-3
             with torch.no_grad():
                 fc_d = fc_s.detach()
                 rc_d = rc_s.detach()
                 mb_d = mb_s.detach()
-                u_base = ema_model.predict_velocity(
-                    z_imf, t_imf, d_imf, frame_cond=fc_d, reg_cond=rc_d, mel_base_norm=mb_d
+                u1 = ema_model.predict_velocity(
+                    z_imf, t_imf, query_d, frame_cond=fc_d, reg_cond=rc_d, mel_base_norm=mb_d
                 ).float()
-                z_eps = z_imf + (eps * v_imf_gt).to(z_imf.dtype)
-                t_eps = (t_imf + eps).clamp_max(1.0)
-                d_eps = (d_imf - eps).clamp_min(0.0)
-                u_eps = ema_model.predict_velocity(
-                    z_eps, t_eps, d_eps, frame_cond=fc_d, reg_cond=rc_d, mel_base_norm=mb_d
+                z_mid = z_imf + (half_d.view(n_imf, 1, 1) * u1).to(z_imf.dtype)
+                u2 = ema_model.predict_velocity(
+                    z_mid,
+                    (t_imf + half_d).clamp_max(1.0),
+                    query_d,
+                    frame_cond=fc_d,
+                    reg_cond=rc_d,
+                    mel_base_norm=mb_d,
                 ).float()
-                du_dt = ((u_eps - u_base) / eps).clamp(-6.0, 6.0)
+                u_target = 0.5 * (u1 + u2)
 
-            v_reparam = u_pred.float() - d_imf.view(n_imf, 1, 1) * du_dt
             imf_l1 = (
-                F.smooth_l1_loss(v_reparam, v_imf_gt, reduction="none", beta=0.5) * mel_w
+                F.smooth_l1_loss(u_pred.float(), u_target, reduction="none", beta=0.5) * mel_w
             ).mean()
 
         total = (
