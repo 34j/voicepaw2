@@ -307,8 +307,8 @@ def push_feature_cache_to_hf(
     cache_key: str,
     data_dir: Path,
     cache_dir: Path,
-    num_shards: int = 8,
-    private: bool = True,
+    num_shards: int = 16,
+    private: bool = False,
     token: str | None = None,
 ) -> bool:
     """Pack and upload a completed feature cache to a private HF dataset repo in tar shards."""

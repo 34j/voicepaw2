@@ -532,7 +532,7 @@ def prepare_feature_cache(
     device: str | None = None,
     hf_cache_repo: str | None = None,
     hf_cache_key: str | None = None,
-    hf_private: bool = True,
+    hf_private: bool = False,
 ) -> Path:
     """Pre-extract BigVGAN mel, content + formant-perturbed content, SwiftF0/YIN & stats.
 

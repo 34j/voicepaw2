@@ -427,7 +427,7 @@ def train_model(cfg: TrainConfig) -> Path:
         cache_formant_aug=cfg.formant_aug_prob > 0.0,
         hf_cache_repo=cfg.hf_cache_repo,
         hf_cache_key=cfg.hf_cache_key,
-        hf_private=cfg.hf_private,
+        hf_private=cfg.hf_cache_private,
     )
     cache_meta = json.loads((cache_dir / "cache_meta.json").read_text(encoding="utf-8"))
     cfg.content_dim = int(cache_meta.get("content_dim", cfg.content_dim))

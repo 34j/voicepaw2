@@ -82,6 +82,7 @@ class TrainConfig:
     hf_subdir: str | None = None
     hf_cache_repo: str | None = None
     hf_cache_key: str | None = None
+    hf_cache_private: bool = False
     hf_private: bool = True
     ram_cache: Literal["auto", "on", "off"] = "auto"
     logger: LoggerBackend = "tensorboard"

@@ -63,7 +63,7 @@ def cache(
     cache_formant_aug: bool = True,
     hf_cache_repo: str | None = None,
     hf_cache_key: str | None = None,
-    hf_private: bool = True,
+    hf_private: bool = False,
 ) -> None:
     """Pre-extract (or pull from HF Hub) BigVGAN mel, speech content, SwiftF0/YIN & profiles."""
     _configure_logging()
