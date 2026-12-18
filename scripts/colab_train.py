@@ -146,30 +146,35 @@ def _wait_operation(cp_bin: str, op_id: str, wait_secs: int = 180) -> dict[str, 
 
 def _ctl_exec_python(
     cp_bin: str,
-    session_name: str,
+    runtime_ref: str,
     py_code: str,
     *,
     wait_secs: int = 60,
 ) -> tuple[str, str]:
-    """Run a short Python snippet on ``session_name`` via ``colab-playground ctl exec --bash``."""
-    b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
-    bash_code = f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\""
-    with _HELPER_EXEC_LOCK:
-        resp = _ctl(
-            cp_bin,
-            "exec",
-            session_name,
-            "--bash",
-            "--code",
-            bash_code,
-            "--yes",
-            timeout=60.0,
-        )
-        op_id = _extract_op_id(resp)
-        if not op_id:
-            return "failed", json.dumps(resp.get("error") or resp)
-        done = _wait_operation(cp_bin, op_id, wait_secs=wait_secs)
-        return _op_state(done), _op_output(done)
+    """Run a short Python snippet on ``runtime_ref`` via ``colab-playground ctl exec --file``."""
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".py", prefix="vp2_cp_", delete=False, encoding="utf-8"
+    ) as tf:
+        tf.write(py_code)
+        tmp_path = Path(tf.name)
+    try:
+        with _HELPER_EXEC_LOCK:
+            resp = _ctl(
+                cp_bin,
+                "exec",
+                runtime_ref,
+                "--file",
+                str(tmp_path),
+                "--yes",
+                timeout=60.0,
+            )
+            op_id = _extract_op_id(resp)
+            if not op_id:
+                return "failed", json.dumps(resp.get("error") or resp)
+            done = _wait_operation(cp_bin, op_id, wait_secs=wait_secs)
+            return _op_state(done), _op_output(done)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _find_runtime(cp_bin: str, session_name: str) -> dict[str, Any] | None:
@@ -752,17 +757,19 @@ def _worker_loop(
                 continue
 
         # Verify actual GPU via nvidia-smi (kill & retry immediately on silent T4 downgrade!)
-        gpu_name = str(rt.get("gpu") or "")
+        rt_ref = str((rt.get("id") or {}).get("endpoint") or session_name)
+        gpu_name = str(rt.get("gpu") or rt.get("hardware") or "")
         vram_mib = rt.get("vram_mib")
-        if _is_wrong_gpu(hardware, gpu_name):
-            gpu_name, vram_mib = _probe_remote_gpu(cp_bin, session_name)
-        _log(worker, f"Allocated GPU: {gpu_name} ({vram_mib} MiB)")
+        probed_gpu, probed_vram = _probe_remote_gpu(cp_bin, rt_ref)
+        if probed_gpu != "UNKNOWN":
+            gpu_name, vram_mib = probed_gpu, probed_vram
+        _log(worker, f"Allocated GPU: {gpu_name} ({vram_mib} MiB) [ref={rt_ref}]")
         if _is_wrong_gpu(hardware, gpu_name):
             _log(
                 worker,
                 f"SILENT DOWNGRADE DETECTED (wanted {hardware}, got {gpu_name}) — killing & retrying!",
             )
-            _stop_session(cp_bin, session_name, worker)
+            _stop_session(cp_bin, rt_ref, worker)
             time.sleep(min(120.0, 15.0 * attempt))
             continue
 
@@ -772,7 +779,7 @@ def _worker_loop(
             hf_token=hf_token,
             cache_key=cache_key,
         )
-        ok_launch, launch_msg = _launch_detached_remote(cp_bin, session_name, worker_py)
+        ok_launch, launch_msg = _launch_detached_remote(cp_bin, rt_ref, worker_py)
         if not ok_launch:
             _log(worker, f"Detached launch failed ({launch_msg}); retrying in 30s...")
             time.sleep(30.0)
@@ -789,7 +796,7 @@ def _worker_loop(
         while True:
             time.sleep(args.poll_interval)
             poll_ok, alive, exit_rc, log_offset, chunk = _poll_detached_remote(
-                cp_bin, session_name, log_offset
+                cp_bin, rt_ref, log_offset
             )
             if poll_ok:
                 consec_poll_fails = 0
@@ -816,7 +823,7 @@ def _worker_loop(
 
             # Extend Colab Playground auto-stop guard every 2 hours while actively running
             if time.monotonic() - last_extend >= 7200:
-                _ctl(cp_bin, "extend", session_name, "--yes", timeout=30.0)
+                _ctl(cp_bin, "extend", rt_ref, "--yes", timeout=30.0)
                 last_extend = time.monotonic()
 
             if time.monotonic() - last_sync >= args.sync_interval:
