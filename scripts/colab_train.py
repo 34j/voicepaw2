@@ -613,6 +613,7 @@ def main() -> None:
     parser.add_argument("--ram-cache", default="auto", choices=["auto", "on", "off"])
     parser.add_argument("--a100-archs", default="zipformer_mhc")
     parser.add_argument("--l4-archs", default="rwkv7_convnext_snake")
+    parser.add_argument("--cache-seeder", default="l4", choices=["l4", "a100"])
     parser.add_argument("--a100-session", default="voicepaw2-a100")
     parser.add_argument("--l4-session", default="voicepaw2-l4")
     parser.add_argument("--local-out-dir", default="/home/z/voicepaw2/colab_runs/voicepaw2")
@@ -640,6 +641,9 @@ def main() -> None:
     _log("main", f"colab_bin={colab_bin} | cache_key={cache_key}")
     _log("main", f"A100 ({args.a100_session}): {a100_archs} | L4 ({args.l4_session}): {l4_archs}")
 
+    a100_wait_cache = bool(l4_archs) and args.cache_seeder == "l4"
+    l4_wait_cache = bool(a100_archs) and args.cache_seeder == "a100"
+
     threads: list[threading.Thread] = []
     if a100_archs:
         threads.append(
@@ -650,7 +654,7 @@ def main() -> None:
                     "hardware": "A100",
                     "session_name": args.a100_session,
                     "archs": a100_archs,
-                    "wait_for_cache": False,
+                    "wait_for_cache": a100_wait_cache,
                     "args": args,
                     "hf_token": hf_token,
                     "cache_key": cache_key,
@@ -667,7 +671,7 @@ def main() -> None:
                     "hardware": "L4",
                     "session_name": args.l4_session,
                     "archs": l4_archs,
-                    "wait_for_cache": bool(a100_archs),
+                    "wait_for_cache": l4_wait_cache,
                     "args": args,
                     "hf_token": hf_token,
                     "cache_key": cache_key,
