@@ -1,4 +1,4 @@
-"""2026 Zero-GAN Improved MeanFlow architectures for voicepaw2."""
+"""Zero-GAN Improved MeanFlow architectures for voicepaw2."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from .architectures import (
     DeltaProductMHCBackbone,
     ImprovedMeanFlowVC,
     OrthogonalConditionEncoder,
-    ResidualMeanFlowVC,
     RWKV7ConvNeXtSnakeBackbone,
     TrainLoss,
     ZipformerMHCBackbone,
@@ -18,7 +17,7 @@ from .architectures import (
 from .blocks import extract_lora_state_dict, inject_lora
 
 if TYPE_CHECKING:
-    from voicepaw2.config import ArchName, BottleneckType
+    from voicepaw2.config import ArchName, BottleneckType, FlowParam
 
 
 def create_model(
@@ -30,12 +29,16 @@ def create_model(
     num_heads: int = 8,
     content_dim: int = 816,
     bottleneck_type: BottleneckType = "tanh",
+    flow_param: FlowParam = "x1",
+    residual_mode: bool = False,
     use_imf_jvp: bool = True,
     energy_balanced_loss: bool = True,
+    hf_boost: float = 0.0,
     dispersive_weight: float = 0.05,
     diff_mel_weight: float = 0.25,
+    freq_diff_weight: float = 0.15,
 ) -> ImprovedMeanFlowVC:
-    """Instantiate one of the 2026 Zero-GAN Improved MeanFlow VC architectures."""
+    """Instantiate one of the Zero-GAN Improved MeanFlow VC architectures."""
     return ImprovedMeanFlowVC(
         arch=arch,
         num_speakers=num_speakers,
@@ -44,10 +47,14 @@ def create_model(
         num_heads=num_heads,
         content_dim=content_dim,
         bottleneck_type=bottleneck_type,
+        flow_param=flow_param,
+        residual_mode=residual_mode,
         use_imf_jvp=use_imf_jvp,
         energy_balanced_loss=energy_balanced_loss,
+        hf_boost=hf_boost,
         dispersive_weight=dispersive_weight,
         diff_mel_weight=diff_mel_weight,
+        freq_diff_weight=freq_diff_weight,
     )
 
 
@@ -58,7 +65,6 @@ __all__ = [
     "ImprovedMeanFlowVC",
     "OrthogonalConditionEncoder",
     "RWKV7ConvNeXtSnakeBackbone",
-    "ResidualMeanFlowVC",
     "TrainLoss",
     "ZipformerMHCBackbone",
     "create_model",

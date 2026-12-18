@@ -151,7 +151,7 @@ class HFCheckpointSyncer:
         with tempfile.TemporaryDirectory(prefix=f"vp2_hf_push_{safe_prefix}_") as tmp:
             stage = Path(tmp) / "stage"
             stage.mkdir(parents=True, exist_ok=True)
-            for sub in ("checkpoints", "tb", "samples"):
+            for sub in ("checkpoints", "tb"):
                 src = self.out_dir / sub
                 if src.exists():
                     shutil.copytree(
@@ -160,6 +160,23 @@ class HFCheckpointSyncer:
                         ignore=shutil.ignore_patterns("*.tmp", "*.tar", "*.tar.gz"),
                         dirs_exist_ok=True,
                     )
+            hist_f = self.out_dir / "eval_history.jsonl"
+            if hist_f.exists():
+                shutil.copy2(hist_f, stage / "eval_history.jsonl")
+            # Keep HF private repo lean: upload index.html, references/, and latest 3 step_* dirs
+            samples_src = self.out_dir / "samples"
+            if samples_src.exists():
+                samples_dst = stage / "samples"
+                samples_dst.mkdir(parents=True, exist_ok=True)
+                idx_html = samples_src / "index.html"
+                if idx_html.exists():
+                    shutil.copy2(idx_html, samples_dst / "index.html")
+                refs_dir = samples_src / "references"
+                if refs_dir.exists():
+                    shutil.copytree(refs_dir, samples_dst / "references", dirs_exist_ok=True)
+                step_dirs = sorted(p for p in samples_src.glob("step_*") if p.is_dir())
+                for sdir in step_dirs[-3:]:
+                    shutil.copytree(sdir, samples_dst / sdir.name, dirs_exist_ok=True)
 
             for attempt in range(1, 5):
                 try:

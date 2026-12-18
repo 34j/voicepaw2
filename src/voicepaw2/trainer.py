@@ -1,12 +1,13 @@
-"""2026 Zero-GAN Improved MeanFlow Training Engine, Few-Shot Adaptation & Inference.
+"""Zero-GAN Improved MeanFlow Training Engine, Perceptual Evaluation, Few-Shot LoRA & Inference.
 
 Highlights:
-- Pure Improved MeanFlow (iMF) + Energy-Balanced RFM + Clean-x1 Diff-Mel + Dispersive Loss
-- Japanese HuBERT Phoneme CTC (816-d) + SwiftF0 (MIT, 118x RT CPU) + Formant Perturbation
+- Unified Full-Mel Clean-x1 Improved MeanFlow + Temporal/Spectral Diff-Mel + Dispersive Loss
+- Japanese HuBERT Phoneme CTC (816-d) + SwiftF0 (MIT) + Formant/Denoising/Prosody Augmentation
 - NorMuon + AdEMAMix hybrid optimizer + Warmup-Cosine LR + EDM2 Power-Function EMA (phEMA)
+- Honest Unseen-Male Cross-Gender Evaluation (DNSMOS + CAM++ Anti-Manliness + HuBERT-CTC PER
+  + SwiftF0 Expression + Composite ``val/vc_score`` selecting ``best.safetensors``)
 - Unified Any-to-One base model + optional One(Few-Shot)-to-One SourceProfile & LoRA specialization
-- Live user-controllable adherence sliders (pitch/breathiness/timbre/formant/CFG-Zero*)
-- Autonomous Hugging Face Hub auto-resume & background auto-save (safe when PC is shut down)
+- Autonomous Hugging Face Hub auto-resume & lean background auto-save
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from scipy.signal import resample_poly
 from torch import Tensor
 from tqdm import tqdm
 
+from .config import AdaptConfig, ArchName, F0Backend, OdeSolver, TrainConfig
 from .content import (
     DEFAULT_CONTENT_DIM,
     DEFAULT_CONTENT_MODEL,
@@ -40,6 +42,7 @@ from .content import (
     prepare_feature_cache,
 )
 from .dsp import SourceProfile, SwiftF0Extractor, map_pitch_to_target
+from .eval import PerceptualVCEvaluator
 from .hf_sync import HFCheckpointSyncer, pull_arch_from_hf
 from .logging_utils import ExperimentLogger
 from .models import (
@@ -53,7 +56,7 @@ from .optim import ModelEMA, build_optimizer, update_cosine_lr
 from .vocoder import BIGVGAN_SR, BigVGANMelSpectrogram, BigVGANv2Vocoder
 
 if TYPE_CHECKING:
-    from .config import AdaptConfig, ArchName, F0Backend, TrainConfig
+    from collections.abc import Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +90,7 @@ def _save_state(
     *,
     out_dir: Path,
     step: int,
+    best_score: float,
     best_mel: float,
     done: bool,
     ema: ModelEMA[ImprovedMeanFlowVC],
@@ -98,6 +102,7 @@ def _save_state(
     tmp_path = ckpt_dir / ".latest_state.pt.tmp"
     payload = {
         "step": step,
+        "best_score": best_score,
         "best_mel": best_mel,
         "done": done,
         "ema": {k: v.detach().cpu() for k, v in ema.state_dict().items()},
@@ -115,12 +120,12 @@ def _try_resume(
     ema: ModelEMA[ImprovedMeanFlowVC],
     opt: torch.optim.Optimizer,
     device: torch.device,
-) -> tuple[int, float, bool]:
+) -> tuple[int, float, float, bool]:
     ckpt_dir = out_dir / "checkpoints"
     weights_path = ckpt_dir / "latest.safetensors"
     state_path = ckpt_dir / "latest_state.pt"
     if not weights_path.exists() or not state_path.exists():
-        return 0, float("inf"), False
+        return 0, -1.0, float("inf"), False
     try:
         model.load_state_dict(load_file(str(weights_path), device="cpu"), strict=True)
         payload = torch.load(state_path, map_location=device, weights_only=False)
@@ -129,20 +134,63 @@ def _try_resume(
         if "opt" in payload:
             opt.load_state_dict(payload["opt"])
         step = int(payload.get("step", 0))
+        best_score = float(payload.get("best_score", -1.0))
         best_mel = float(payload.get("best_mel", float("inf")))
         done = bool(payload.get("done", False))
         logger.info(
-            "Resumed %s from step=%d (best_mel=%.4f, done=%s)",
+            "Resumed %s from step=%d (best_vc_score=%.2f, best_mel=%.4f, done=%s)",
             out_dir.name,
             step,
+            best_score,
             best_mel,
             done,
         )
     except (OSError, RuntimeError, KeyError, ValueError) as exc:
         logger.warning("Failed resuming checkpoint in %s (%s); starting fresh.", ckpt_dir, exc)
-        return 0, float("inf"), False
+        return 0, -1.0, float("inf"), False
     else:
-        return step, best_mel, done
+        return step, best_score, best_mel, done
+
+
+def _model_from_cfg(cfg: TrainConfig, num_speakers: int) -> ImprovedMeanFlowVC:
+    return create_model(
+        cfg.arch,
+        num_speakers=num_speakers,
+        model_dim=cfg.model_dim,
+        num_layers=cfg.num_layers,
+        num_heads=cfg.num_heads,
+        content_dim=cfg.content_dim,
+        bottleneck_type=cfg.bottleneck_type,
+        flow_param=cfg.flow_param,
+        residual_mode=cfg.residual_mode,
+        use_imf_jvp=cfg.use_imf_jvp,
+        energy_balanced_loss=cfg.energy_balanced_loss,
+        hf_boost=cfg.hf_boost,
+        dispersive_weight=cfg.dispersive_weight,
+        diff_mel_weight=cfg.diff_mel_weight,
+        freq_diff_weight=cfg.freq_diff_weight,
+    )
+
+
+def _model_from_meta(
+    cfg_d: Mapping[str, Any], speakers: list[dict[str, Any]]
+) -> ImprovedMeanFlowVC:
+    return create_model(
+        cfg_d["arch"],
+        num_speakers=max(
+            (int(s.get("speaker_id", s.get("id", 0))) for s in speakers),
+            default=0,
+        )
+        + 1,
+        model_dim=int(cfg_d.get("model_dim", 384)),
+        num_layers=int(cfg_d.get("num_layers", 8)),
+        num_heads=int(cfg_d.get("num_heads", 8)),
+        content_dim=int(cfg_d.get("content_dim", DEFAULT_CONTENT_DIM)),
+        bottleneck_type=cfg_d.get("bottleneck_type", "tanh"),
+        flow_param=cfg_d.get("flow_param", "x1"),
+        residual_mode=bool(cfg_d.get("residual_mode", False)),
+        hf_boost=float(cfg_d.get("hf_boost", 0.0)),
+    )
 
 
 def _probe_batch_size(
@@ -157,19 +205,7 @@ def _probe_batch_size(
 
     total_vram = torch.cuda.get_device_properties(device).total_memory
     limit_bytes = int(total_vram * cfg.target_vram_fraction)
-    probe_model = create_model(
-        cfg.arch,
-        num_speakers=num_speakers,
-        model_dim=cfg.model_dim,
-        num_layers=cfg.num_layers,
-        num_heads=cfg.num_heads,
-        content_dim=cfg.content_dim,
-        bottleneck_type=cfg.bottleneck_type,
-        use_imf_jvp=cfg.use_imf_jvp,
-        energy_balanced_loss=cfg.energy_balanced_loss,
-        dispersive_weight=cfg.dispersive_weight,
-        diff_mel_weight=cfg.diff_mel_weight,
-    ).to(device)
+    probe_model = _model_from_cfg(cfg, num_speakers).to(device)
     probe_ema = ModelEMA(probe_model, use_phema=cfg.use_phema)
     probe_opt = build_optimizer(probe_model, optimizer_name=cfg.optimizer)
     use_bf16 = cfg.mixed_precision == "bf16"
@@ -241,7 +277,6 @@ def _probe_batch_size(
             failed_hi = cand
             break
 
-    # Refine midpoint in multiples of 16 when doubling overshoots (e.g. 128 ok, 256 OOM -> 192)
     if failed_hi is not None and failed_hi - best_bs >= 32:
         lo, hi = best_bs, failed_hi
         while hi - lo >= 32:
@@ -260,161 +295,8 @@ def _probe_batch_size(
     return best_bs
 
 
-@torch.no_grad()
-def _run_validation(
-    *,
-    ema_model: ImprovedMeanFlowVC,
-    val_ds: CachedMelFeatureDataset,
-    vocoder: BigVGANv2Vocoder,
-    cfg: TrainConfig,
-    exp_logger: ExperimentLogger,
-    device: torch.device,
-    step: int,
-    swiftf0: SwiftF0Extractor | None = None,
-) -> dict[str, float]:
-    """Evaluate 1-step & 4-step reconstruction mel L1 + real Dainsleif -> Nahida/Furina audio."""
-    ema_model.eval()
-    mel_l1_4: list[float] = []
-    mel_l1_1: list[float] = []
-
-    n_eval = min(16, len(val_ds))
-    for i in range(n_eval):
-        item = val_ds[i]
-        vf = int(item["valid_frames"])
-        mel_gt = item["mel"].unsqueeze(0).to(device)
-        content = item["content"].unsqueeze(0).to(device)
-        f0 = item["f0"].unsqueeze(0).to(device)
-        uv = item["uv"].unsqueeze(0).to(device)
-        rms = item["rms"].unsqueeze(0).to(device)
-        hnr = item["hnr"].unsqueeze(0).to(device)
-        flux = item["flux"].unsqueeze(0).to(device)
-        spk = item["speaker_id"].unsqueeze(0).to(device)
-
-        pred_4 = ema_model.sample_mel(
-            content=content,
-            target_f0=f0,
-            uv=uv,
-            rms=rms,
-            hnr=hnr,
-            flux=flux,
-            speaker_id=spk,
-            steps=cfg.val_steps,
-            cfg_scale=1.0,
-            seed=42,
-        )
-        pred_1 = ema_model.sample_mel(
-            content=content,
-            target_f0=f0,
-            uv=uv,
-            rms=rms,
-            hnr=hnr,
-            flux=flux,
-            speaker_id=spk,
-            steps=1,
-            cfg_scale=1.0,
-            seed=42,
-        )
-        mel_l1_4.append(float(torch.abs(pred_4[..., :vf] - mel_gt[..., :vf]).mean().item()))
-        mel_l1_1.append(float(torch.abs(pred_1[..., :vf] - mel_gt[..., :vf]).mean().item()))
-
-    metrics: dict[str, float] = {
-        "val/mel_l1_4step": sum(mel_l1_4) / max(1, len(mel_l1_4)),
-        "val/mel_l1_1step": sum(mel_l1_1) / max(1, len(mel_l1_1)),
-    }
-
-    if val_ds.female_speaker_ids:
-        target_fem_ids = val_ds.female_speaker_ids[:2]
-        male_indices = [idx for idx, it in enumerate(val_ds.items) if not it["is_female"]]
-        if not male_indices:
-            male_indices = [0]
-
-        src_item = val_ds[male_indices[0]]
-        vf = int(src_item["valid_frames"])
-        src_name = str(src_item["speaker"])
-        src_mel = src_item["mel"].unsqueeze(0).to(device)
-        src_content = src_item["content"].unsqueeze(0).to(device)
-        src_f0 = src_item["f0"].unsqueeze(0).to(device)
-        src_uv = src_item["uv"].unsqueeze(0).to(device)
-        src_rms = src_item["rms"].unsqueeze(0).to(device)
-        src_hnr = src_item["hnr"].unsqueeze(0).to(device)
-        src_flux = src_item["flux"].unsqueeze(0).to(device)
-
-        if step in {0, cfg.val_every}:
-            src_copy_wav = vocoder(src_mel[..., :vf])[0]
-            exp_logger.log_audio(f"val_src/{src_name}", src_copy_wav, BIGVGAN_SR, step)
-
-        for idx_t, tgt_id in enumerate(target_fem_ids):
-            tgt_meta = val_ds.speakers[tgt_id]
-            tgt_name = str(tgt_meta["name"])
-            mapped_f0, _ = map_pitch_to_target(
-                f0=src_f0,
-                uv=src_uv,
-                src_log_mean=src_item["f0_log_mean"].unsqueeze(0).to(device),
-                src_log_std=src_item["f0_log_std"].unsqueeze(0).to(device),
-                tgt_log_mean=torch.tensor([float(tgt_meta["f0_log_mean"])], device=device),
-                tgt_log_std=torch.tensor([float(tgt_meta["f0_log_std"])], device=device),
-            )
-            tgt_bank = val_ds.speaker_banks.get(tgt_id)
-            ret_content = (
-                knn_replace_content(src_content, tgt_bank, index_rate=cfg.val_index_rate)
-                if tgt_bank is not None
-                else src_content
-            )
-            tgt_spk = torch.tensor([tgt_id], dtype=torch.long, device=device)
-
-            mel_4 = ema_model.sample_mel(
-                content=ret_content,
-                target_f0=mapped_f0,
-                uv=src_uv,
-                rms=src_rms,
-                hnr=src_hnr,
-                flux=src_flux,
-                speaker_id=tgt_spk,
-                steps=cfg.val_steps,
-                cfg_scale=cfg.val_cfg_scale,
-                pitch_adherence=cfg.val_pitch_adherence,
-                breathiness_adherence=cfg.val_breathiness_adherence,
-                cfg_zero_star=True,
-                seed=42,
-            )
-            wav_4 = vocoder(mel_4[..., :vf])[0]
-            exp_logger.log_audio(f"val_vc_4step/{src_name}_to_{tgt_name}", wav_4, BIGVGAN_SR, step)
-
-            # Log objective SwiftF0 pitch accuracy & voiced confidence on primary M->F conversion!
-            if idx_t == 0 and swiftf0 is not None and swiftf0.available:
-                f0_out, uv_out = swiftf0.extract(
-                    wav_4.unsqueeze(0), sample_rate=BIGVGAN_SR, target_frames=vf
-                )
-                v_mask = uv_out[0, 0] >= 0.5
-                metrics["val/vc_voiced_ratio"] = float(v_mask.float().mean().item())
-                if v_mask.any():
-                    metrics["val/vc_f0_med_hz"] = float(f0_out[0, 0][v_mask].median().item())
-                    metrics["val/vc_f0_conf"] = float(uv_out[0, 0][v_mask].mean().item())
-
-            mel_1 = ema_model.sample_mel(
-                content=ret_content,
-                target_f0=mapped_f0,
-                uv=src_uv,
-                rms=src_rms,
-                hnr=src_hnr,
-                flux=src_flux,
-                speaker_id=tgt_spk,
-                steps=1,
-                cfg_scale=cfg.val_cfg_scale,
-                pitch_adherence=cfg.val_pitch_adherence,
-                breathiness_adherence=cfg.val_breathiness_adherence,
-                cfg_zero_star=True,
-                seed=42,
-            )
-            wav_1 = vocoder(mel_1[..., :vf])[0]
-            exp_logger.log_audio(f"val_vc_1step/{src_name}_to_{tgt_name}", wav_1, BIGVGAN_SR, step)
-
-    exp_logger.log_scalars(metrics, step)
-    return metrics
-
-
 def train_model(cfg: TrainConfig) -> Path:
-    """Train a 2026 Zero-GAN Improved MeanFlow voicepaw2 model."""
+    """Train a Zero-GAN Improved MeanFlow voicepaw2 model with perceptual VC selection."""
     random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
     torch.set_float32_matmul_precision("high")
@@ -425,6 +307,7 @@ def train_model(cfg: TrainConfig) -> Path:
         content_model=cfg.content_model,
         f0_backend=cfg.f0_backend,
         cache_formant_aug=cfg.formant_aug_prob > 0.0,
+        cache_batch_size=cfg.cache_batch_size,
         hf_cache_repo=cfg.hf_cache_repo,
         hf_cache_key=cfg.hf_cache_key,
         hf_private=cfg.hf_cache_private,
@@ -451,7 +334,7 @@ def train_model(cfg: TrainConfig) -> Path:
     if cfg.auto_batch_size and accelerator.is_main_process:
         cfg.batch_size = _probe_batch_size(cfg=cfg, num_speakers=num_speakers, device=device)
 
-    train_loader, train_ds, val_ds = build_dataloaders(
+    train_loader, train_ds, val_ds, unseen_ds = build_dataloaders(
         cfg.data_dir,
         content_model=cfg.content_model,
         use_pretrained=cfg.use_pretrained_content,
@@ -461,32 +344,26 @@ def train_model(cfg: TrainConfig) -> Path:
         segment_frames=cfg.segment_frames,
         female_sample_weight=cfg.female_sample_weight,
         formant_aug_prob=cfg.formant_aug_prob,
+        prosody_aug_prob=cfg.prosody_aug_prob,
         ram_cache=cfg.ram_cache,
     )
 
-    model = create_model(
-        cfg.arch,
-        num_speakers=num_speakers,
-        model_dim=cfg.model_dim,
-        num_layers=cfg.num_layers,
-        num_heads=cfg.num_heads,
-        content_dim=cfg.content_dim,
-        bottleneck_type=cfg.bottleneck_type,
-        use_imf_jvp=cfg.use_imf_jvp,
-        energy_balanced_loss=cfg.energy_balanced_loss,
-        dispersive_weight=cfg.dispersive_weight,
-        diff_mel_weight=cfg.diff_mel_weight,
-    )
+    model = _model_from_cfg(cfg, num_speakers)
     model.set_mel_channel_std(train_ds.mel_channel_std)
     n_params = sum(p.numel() for p in model.parameters())
     logger.info(
-        "Initialized %s (%.2fM params, opt=%s, f0=%s, content=%s[%d])",
+        "Initialized %s (%.2fM params, param=%s, residual=%s, solver=%s, opt=%s, f0=%s, "
+        "train=%d, val=%d, unseen_eval=%d)",
         arch_tag,
         n_params / 1e6,
+        cfg.flow_param,
+        cfg.residual_mode,
+        cfg.val_ode_solver,
         cfg.optimizer,
         cfg.f0_backend,
-        cfg.content_model,
-        cfg.content_dim,
+        len(train_ds),
+        len(val_ds),
+        len(unseen_ds),
     )
 
     opt = build_optimizer(
@@ -507,12 +384,19 @@ def train_model(cfg: TrainConfig) -> Path:
     if cfg.compile_model and device.type == "cuda":
         accelerator.unwrap_model(model).enable_compile()
         ema.shadow.enable_compile()
-        logger.info("Enabled torch.compile on %s backbone (zero state_dict overhead).", arch_tag)
+        logger.info("Enabled torch.compile on %s backbone.", arch_tag)
 
     vocoder = BigVGANv2Vocoder(use_pretrained=cfg.use_pretrained_vocoder)
     swiftf0_val = SwiftF0Extractor() if cfg.f0_backend == "swiftf0" else None
+    evaluator: PerceptualVCEvaluator | None = None
     if accelerator.is_main_process:
-        vocoder.load(device)
+        # Keep BigVGAN-v2 on CPU during training steps (moved to GPU only during eval!)
+        vocoder.load("cpu")
+        evaluator = PerceptualVCEvaluator(
+            content_model=cfg.content_model,
+            use_pretrained=cfg.use_pretrained_eval and cfg.use_pretrained_content,
+            device=device,
+        )
 
     hf_arch_path = f"{cfg.hf_subdir.strip('/')}/{arch_tag}" if cfg.hf_subdir else arch_tag
     hf_syncer: HFCheckpointSyncer | None = None
@@ -536,6 +420,10 @@ def train_model(cfg: TrainConfig) -> Path:
                 "arch": arch_tag,
                 "params_m": round(n_params / 1e6, 2),
                 "batch_size": cfg.batch_size,
+                "flow_param": cfg.flow_param,
+                "residual_mode": cfg.residual_mode,
+                "ode_solver": cfg.val_ode_solver,
+                "hf_boost": cfg.hf_boost,
                 "optimizer": cfg.optimizer,
                 "f0_backend": cfg.f0_backend,
                 "content_model": cfg.content_model,
@@ -547,11 +435,12 @@ def train_model(cfg: TrainConfig) -> Path:
     )
 
     step = 0
+    best_score = -1.0
     best_mel = float("inf")
     last_ckpt = out_dir / "checkpoints" / "latest.safetensors"
 
     if cfg.resume:
-        step, best_mel, _ = _try_resume(
+        step, best_score, best_mel, _ = _try_resume(
             out_dir=out_dir,
             model=accelerator.unwrap_model(model),
             ema=ema,
@@ -624,6 +513,7 @@ def train_model(cfg: TrainConfig) -> Path:
                 "train/flow": float(losses.flow_l1.item()),
                 "train/imf": float(losses.imf_l1.item()),
                 "train/diff_mel": float(losses.diff_mel.item()),
+                "train/freq_diff": float(losses.freq_diff.item()),
                 "train/dispersive": float(losses.dispersive.item()),
                 "train/lr_mult": lr_mult,
             }
@@ -631,7 +521,7 @@ def train_model(cfg: TrainConfig) -> Path:
                 base=f"{metrics['train/base_mel']:.3f}",
                 flow=f"{metrics['train/flow']:.3f}",
                 imf=f"{metrics['train/imf']:.3f}",
-                dm=f"{metrics['train/diff_mel']:.3f}",
+                df=f"{metrics['train/freq_diff']:.3f}",
             )
             if exp_logger is not None:
                 exp_logger.log_scalars(metrics, step)
@@ -639,20 +529,43 @@ def train_model(cfg: TrainConfig) -> Path:
         if (
             (step % cfg.val_every == 0 or step == cfg.max_steps)
             and accelerator.is_main_process
-            and exp_logger is not None
+            and evaluator is not None
         ):
-            val_m = _run_validation(
-                ema_model=ema.shadow,
-                val_ds=val_ds,
-                vocoder=vocoder,
-                cfg=cfg,
-                exp_logger=exp_logger,
-                device=device,
-                step=step,
-                swiftf0=swiftf0_val,
+            vocoder.load(device)
+            try:
+                val_m = evaluator.evaluate(
+                    model=ema.shadow,
+                    val_ds=val_ds,
+                    unseen_ds=unseen_ds if len(unseen_ds) > 0 else None,
+                    vocoder=vocoder,
+                    cfg=cfg,
+                    out_dir=out_dir,
+                    step=step,
+                    exp_logger=exp_logger,
+                    swiftf0=swiftf0_val,
+                )
+            finally:
+                vocoder.load("cpu")
+                evaluator.offload_to_cpu()
+            vc_score = float(val_m.get("val/vc_score", 0.0))
+            mel_4 = float(val_m.get("val/mel_l1_4step", float("inf")))
+            logger.info(
+                "[%s step %d] vc_score=%.2f | mel4=%.3f | flat=%.4f | bak_mos=%.2f | "
+                "spkT=%.3f | anti_male=%+.3f | ctc_per=%.3f | f0r=%.3f",
+                arch_tag,
+                step,
+                vc_score,
+                mel_4,
+                val_m.get("val/vc_flatness_2_10k", 0.0),
+                val_m.get("val/vc_dnsmos_bak", 0.0),
+                val_m.get("val/vc_spk_sim_target", 0.0),
+                val_m.get("val/vc_anti_manliness_margin", 0.0),
+                val_m.get("val/vc_ctc_per", 0.0),
+                val_m.get("val/vc_f0_corr", 0.0),
             )
-            if val_m["val/mel_l1_4step"] < best_mel:
-                best_mel = val_m["val/mel_l1_4step"]
+            best_mel = min(best_mel, mel_4)
+            if vc_score > best_score:
+                best_score = vc_score
                 _save_checkpoint(ema.shadow, cfg, train_ds.speakers, out_dir, "best")
 
         if (step % cfg.save_every == 0 or step == cfg.max_steps) and accelerator.is_main_process:
@@ -663,6 +576,7 @@ def train_model(cfg: TrainConfig) -> Path:
             _save_state(
                 out_dir=out_dir,
                 step=step,
+                best_score=best_score,
                 best_mel=best_mel,
                 done=step >= cfg.max_steps,
                 ema=ema,
@@ -682,12 +596,91 @@ def train_model(cfg: TrainConfig) -> Path:
     return last_ckpt
 
 
+def evaluate_checkpoint(
+    checkpoint_path: str | Path,
+    *,
+    data_dir: str | Path,
+    output_dir: str | Path,
+    steps: int = 4,
+    ode_solver: OdeSolver = "heun",
+    cfg_scale: float = 1.35,
+    index_rate: float = 0.25,
+    max_pairs: int = 8,
+    vocoder_checkpoint: str | Path | None = None,
+    use_pretrained_vocoder: bool = True,
+    use_pretrained_eval: bool = True,
+    f0_backend: F0Backend = "swiftf0",
+    device: str | None = None,
+) -> dict[str, float]:
+    """Run full cross-gender unseen-male evaluation & generate HTML audio gallery for a ckpt."""
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    ckpt = Path(checkpoint_path)
+    meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
+    cfg_d: dict[str, Any] = meta["config"]
+    speakers: list[dict[str, Any]] = meta["speakers"]
+
+    model = _model_from_meta(cfg_d, speakers)
+    model.load_state_dict(load_file(str(ckpt), device="cpu"), strict=True)
+    model.eval().to(dev)
+
+    content_model = str(cfg_d.get("content_model", DEFAULT_CONTENT_MODEL))
+    use_pre_c = bool(cfg_d.get("use_pretrained_content", True))
+    val_ds = CachedMelFeatureDataset(
+        data_dir,
+        content_model=content_model,
+        use_pretrained=use_pre_c,
+        f0_backend=f0_backend,
+        split="val",
+        ram_cache="off",
+    )
+    unseen_ds = CachedMelFeatureDataset(
+        data_dir,
+        content_model=content_model,
+        use_pretrained=use_pre_c,
+        f0_backend=f0_backend,
+        split="unseen_val",
+        ram_cache="off",
+    )
+    vocoder = BigVGANv2Vocoder(
+        use_pretrained=use_pretrained_vocoder,
+        checkpoint_path=vocoder_checkpoint,
+    )
+    vocoder.load(dev)
+    swiftf0 = SwiftF0Extractor() if f0_backend == "swiftf0" else None
+    evaluator = PerceptualVCEvaluator(
+        content_model=content_model,
+        use_pretrained=use_pretrained_eval and use_pre_c,
+        device=dev,
+    )
+    eval_cfg = TrainConfig(
+        val_steps=steps,
+        val_ode_solver=ode_solver,
+        val_cfg_scale=cfg_scale,
+        val_index_rate=index_rate,
+        eval_max_pairs=max_pairs,
+    )
+    out_p = Path(output_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    metrics = evaluator.evaluate(
+        model=model,
+        val_ds=val_ds,
+        unseen_ds=unseen_ds if len(unseen_ds) > 0 else None,
+        vocoder=vocoder,
+        cfg=eval_cfg,
+        out_dir=out_p,
+        step=0,
+        swiftf0=swiftf0,
+    )
+    (out_p / "eval_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    return metrics
+
+
 def run_arena(
     base_cfg: TrainConfig,
     archs: tuple[ArchName, ...] = ALL_ARCHS,
     steps_per_arch: int | None = None,
 ) -> dict[str, Path]:
-    """Train and compare multiple distinct 2026 architectures under one unified output directory."""
+    """Train and compare multiple distinct architectures under one unified output directory."""
     results: dict[str, Path] = {}
     for arch in archs:
         cfg = copy.deepcopy(base_cfg)
@@ -705,11 +698,7 @@ def run_arena(
 
 
 def adapt_few_shot(cfg: AdaptConfig) -> Path:
-    """Run optional One(Few-Shot)-to-One LoRA specialization on a pretrained base model.
-
-    Adapts tiny LoRA matrices (~1-3 MB) on 30s..5min of target anime audio without modifying
-    the Any-to-One base checkpoint.
-    """
+    """Run optional One(Few-Shot)-to-One LoRA specialization on a pretrained base model."""
     random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -724,16 +713,7 @@ def adapt_few_shot(cfg: AdaptConfig) -> Path:
 
     content_model = str(cfg_d.get("content_model", DEFAULT_CONTENT_MODEL))
     content_dim = int(cfg_d.get("content_dim", DEFAULT_CONTENT_DIM))
-    model = create_model(
-        cfg_d["arch"],
-        num_speakers=max((int(s.get("speaker_id", s.get("id", 0))) for s in speakers), default=0)
-        + 1,
-        model_dim=int(cfg_d.get("model_dim", 384)),
-        num_layers=int(cfg_d.get("num_layers", 8)),
-        num_heads=int(cfg_d.get("num_heads", 8)),
-        content_dim=content_dim,
-        bottleneck_type=cfg_d.get("bottleneck_type", "tanh"),
-    )
+    model = _model_from_meta(cfg_d, speakers)
     model.load_state_dict(load_file(str(ckpt), device="cpu"), strict=True)
     replaced = inject_lora(model, rank=cfg.lora_rank, alpha=cfg.lora_alpha)
     model.to(device)
@@ -849,13 +829,7 @@ def adapt_few_shot(cfg: AdaptConfig) -> Path:
 
 
 class VoiceConverter:
-    """Unified Any-to-One & Optional One(Few-Shot)-to-One Voice Converter.
-
-    - Default (no ``source_profile_path`` / ``adapter_path``): pure **Any-to-One** mode.
-    - With ``source_profile_path``: calibrated **One(Few-Shot)-to-One** zero-lag pitch &
-      male vocal-tract de-biasing.
-    - With ``adapter_path``: loads tiny rank-8 LoRA specialist weights on top of base model.
-    """
+    """Unified Any-to-One & Optional One(Few-Shot)-to-One Voice Converter."""
 
     def __init__(
         self,
@@ -864,12 +838,13 @@ class VoiceConverter:
         speaker_banks_path: str | Path | None = None,
         source_profile_path: str | Path | None = None,
         adapter_path: str | Path | None = None,
+        vocoder_checkpoint: str | Path | None = None,
         device: str | None = None,
         use_pretrained_vocoder: bool = True,
         use_pretrained_content: bool = True,
         f0_backend: F0Backend = "swiftf0",
     ) -> None:
-        """Load base checkpoint, optional SourceProfile & LoRA adapter, content encoder, vocoder."""
+        """Load base checkpoint, optional SourceProfile, LoRA adapter, content encoder, vocoder."""
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.f0_backend: F0Backend = f0_backend
         ckpt = Path(checkpoint_path)
@@ -880,19 +855,7 @@ class VoiceConverter:
         content_model = str(cfg_d.get("content_model", DEFAULT_CONTENT_MODEL))
         content_dim = int(cfg_d.get("content_dim", DEFAULT_CONTENT_DIM))
 
-        self.model = create_model(
-            cfg_d["arch"],
-            num_speakers=max(
-                (int(s.get("speaker_id", s.get("id", 0))) for s in self.speakers),
-                default=0,
-            )
-            + 1,
-            model_dim=int(cfg_d.get("model_dim", 384)),
-            num_layers=int(cfg_d.get("num_layers", 8)),
-            num_heads=int(cfg_d.get("num_heads", 8)),
-            content_dim=content_dim,
-            bottleneck_type=cfg_d.get("bottleneck_type", "tanh"),
-        )
+        self.model = _model_from_meta(cfg_d, self.speakers)
         self.model.load_state_dict(load_file(str(ckpt), device="cpu"), strict=True)
 
         if adapter_path is not None and Path(adapter_path).exists():
@@ -922,7 +885,10 @@ class VoiceConverter:
             fallback_dim=content_dim,
         ).to(self.device)
         self.content_ext.load(self.device)
-        self.vocoder = BigVGANv2Vocoder(use_pretrained=use_pretrained_vocoder)
+        self.vocoder = BigVGANv2Vocoder(
+            use_pretrained=use_pretrained_vocoder,
+            checkpoint_path=vocoder_checkpoint,
+        )
         self.vocoder.load(self.device)
 
         self.speaker_banks: dict[int, Tensor] = {}
@@ -937,10 +903,11 @@ class VoiceConverter:
         input_wav: str | Path,
         output_wav: str | Path,
         *,
-        target_speaker: str = "Nahida",
+        target_speaker: str = "Furina",
         steps: int = 4,
-        cfg_scale: float = 1.75,
-        index_rate: float = 0.35,
+        ode_solver: OdeSolver = "heun",
+        cfg_scale: float = 1.35,
+        index_rate: float = 0.25,
         pitch_shift: float | None = None,
         pitch_adherence: float = 1.0,
         pitch_expressiveness: float = 1.0,
@@ -969,7 +936,6 @@ class VoiceConverter:
         n_frames = feats["mel"].shape[-1]
         content = self.content_ext(wav_t, target_frames=n_frames, mel_fallback=feats["mel"])
 
-        # Normalize content: calibrated SourceProfile (1-to-1) OR utterance InstanceNorm (any-to-1)
         if self.source_profile is not None:
             content = self.source_profile.normalize_content(content)
         else:
@@ -1019,6 +985,7 @@ class VoiceConverter:
             flux=feats["flux"],
             speaker_id=torch.tensor([tgt_id], dtype=torch.long, device=self.device),
             steps=steps,
+            ode_solver=ode_solver,
             cfg_scale=cfg_scale,
             pitch_adherence=pitch_adherence,
             breathiness_adherence=breathiness_adherence,

@@ -222,22 +222,24 @@ class BigVGANv2Vocoder(nn.Module):
         repo_id: str = BIGVGAN_V2_REPO,
         *,
         use_pretrained: bool = True,
+        checkpoint_path: str | Path | None = None,
     ) -> None:
         """Initialize vocoder wrapper (downloads lazily on first ``load`` or ``forward``)."""
         super().__init__()
         self.repo_id = repo_id
         self.use_pretrained = use_pretrained
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self._model: nn.Module | None = None
         self._fallback = _GriffinLimFallback()
 
-    def load(self, device: torch.device | str) -> None:
-        """Download and load frozen BigVGAN-v2 weights onto ``device``."""
+    def load(self, device: torch.device | str, *, trainable: bool = False) -> nn.Module | None:
+        """Download and load BigVGAN-v2 weights (or fine-tuned override) onto ``device``."""
         if not self.use_pretrained:
             self._fallback.to(device)
-            return
+            return None
         if self._model is not None:
             self._model.to(device)
-            return
+            return self._model
 
         from huggingface_hub import snapshot_download
 
@@ -285,19 +287,39 @@ class BigVGANv2Vocoder(nn.Module):
             )
             h = env_mod.AttrDict(cfg_dict)
             model: Any = bv_mod.BigVGAN(h, use_cuda_kernel=False)
-            ckpt_path = snap_dir / "bigvgan_generator.pt"
+            ckpt_path = (
+                self.checkpoint_path
+                if self.checkpoint_path is not None and self.checkpoint_path.exists()
+                else snap_dir / "bigvgan_generator.pt"
+            )
             state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             gen_state = (
                 state["generator"] if isinstance(state, dict) and "generator" in state else state
             )
-            model.load_state_dict(gen_state, strict=True)
-            model.remove_weight_norm()
-            model.eval()
-            for p in model.parameters():
-                p.requires_grad = False
+            if trainable:
+                model.load_state_dict(gen_state, strict=False)
+                model.train()
+                for p in model.parameters():
+                    p.requires_grad = True
+            else:
+                if any("weight_g" in k for k in gen_state):
+                    model.load_state_dict(gen_state, strict=True)
+                    model.remove_weight_norm()
+                else:
+                    model.remove_weight_norm()
+                    model.load_state_dict(gen_state, strict=True)
+                model.eval()
+                for p in model.parameters():
+                    p.requires_grad = False
             model.to(device)
             self._model = model
-            logger.info("Loaded frozen BigVGAN-v2 vocoder from %s on %s", self.repo_id, device)
+            logger.info(
+                "Loaded %s BigVGAN-v2 vocoder from %s on %s",
+                "trainable" if trainable else "frozen",
+                ckpt_path,
+                device,
+            )
+            return model
         finally:
             if prev_utils is None:
                 sys.modules.pop("utils", None)

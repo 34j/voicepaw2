@@ -37,6 +37,9 @@ dependencies = [
   "tqdm>=4.67",
 ]
 optional-dependencies.full = [
+  "librosa>=0.10",
+  "onnxruntime>=1.19",
+  "speechmos>=0.0.1",
   "swift-f0[audio]>=0.1",
   "transformers>=4.48",
 ]
