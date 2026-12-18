@@ -481,8 +481,6 @@ def _worker_loop(
         if not existing_session:
             _log(worker, f"Attempt {attempt}: allocating {hardware} session '{session_name}'...")
             new_cmd = [colab_bin, "new", "-s", session_name, "--gpu", hardware]
-            if hardware.upper() == "A100":
-                new_cmd.append("--high-mem")
             res = _run(new_cmd, timeout=180.0)
             if res.returncode != 0:
                 _log(worker, f"Allocation failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:220]}")
