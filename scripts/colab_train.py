@@ -101,6 +101,22 @@ def _is_wrong_gpu(hardware: str, gpu_name: str) -> bool:
     )
 
 
+def _exec_snippet(colab_bin: str, session: str, code: str, *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+    """Execute a small Python snippet via `colab exec -s <session> -f <tmp.py>`."""
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".py", prefix="vp2_probe_", delete=False, encoding="utf-8"
+    ) as tf:
+        tf.write(code)
+        p = Path(tf.name)
+    try:
+        return _run(
+            [colab_bin, "exec", "-s", session, "--timeout", str(int(timeout)), "-f", str(p)],
+            timeout=timeout + 25.0,
+        )
+    finally:
+        p.unlink(missing_ok=True)
+
+
 def _probe_remote_gpu(colab_bin: str, session: str) -> tuple[str, int | None]:
     code = (
         "import subprocess\n"
@@ -108,17 +124,20 @@ def _probe_remote_gpu(colab_bin: str, session: str) -> tuple[str, int | None]:
         "'--format=csv,noheader,nounits'], text=True).strip().splitlines()[0]\n"
         "print('GPU_PROBE:' + out)\n"
     )
-    res = _run([colab_bin, "exec", "-s", session, "--timeout", "60", code], timeout=90.0)
-    combined = f"{res.stdout}\n{res.stderr}"
-    for line in combined.splitlines():
-        if "GPU_PROBE:" in line:
-            payload = line.split("GPU_PROBE:", 1)[1].strip()
-            if "," in payload:
-                name, mem_s = payload.split(",", 1)
-                try:
-                    return name.strip(), int(float(mem_s.strip()))
-                except ValueError:
-                    return name.strip(), None
+    for attempt in range(2):
+        res = _exec_snippet(colab_bin, session, code, timeout=45.0)
+        combined = f"{res.stdout}\n{res.stderr}"
+        for line in combined.splitlines():
+            if "GPU_PROBE:" in line:
+                payload = line.split("GPU_PROBE:", 1)[1].strip()
+                if "," in payload:
+                    name, mem_s = payload.split(",", 1)
+                    try:
+                        return name.strip(), int(float(mem_s.strip()))
+                    except ValueError:
+                        return name.strip(), None
+        if attempt == 0:
+            time.sleep(5.0)
     return "UNKNOWN", None
 
 
@@ -489,10 +508,7 @@ def _worker_loop(
         else:
             # Session already exists (e.g. local PC rebooted while Colab kept training!)
             # Probe briefly; if kernel is busy running our training cell, wait & mirror HF!
-            probe = _run(
-                [colab_bin, "exec", "-s", session_name, "--timeout", "12", "print('IDLE_OK')"],
-                timeout=20.0,
-            )
+            probe = _exec_snippet(colab_bin, session_name, "print('IDLE_OK')\n", timeout=12.0)
             if "IDLE_OK" not in (probe.stdout or ""):
                 _log(
                     worker,
