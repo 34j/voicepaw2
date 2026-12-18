@@ -42,7 +42,14 @@ from .dsp import (
     SwiftF0Extractor,
     perturb_formant_pitch_wav,
 )
-from .hf_sync import pull_feature_cache_from_hf, push_feature_cache_to_hf
+from .hf_sync import (
+    pull_feature_cache_from_hf,
+    pull_partial_feature_cache_from_hf,
+    push_feature_cache_to_hf,
+    upload_cache_manifest_to_hf,
+    upload_cache_metadata_to_hf,
+    upload_cache_shard_to_hf,
+)
 from .vocoder import BIGVGAN_HOP, BIGVGAN_N_FFT, BIGVGAN_SR, BIGVGAN_WIN, BigVGANMelSpectrogram
 
 logger = logging.getLogger(__name__)
@@ -618,6 +625,33 @@ def _local_cache_complete(
     return None
 
 
+def _build_duration_capped_batches(
+    indices: list[int],
+    items: list[dict[str, Any]],
+    *,
+    max_bs: int,
+    max_batch_seconds: float,
+) -> list[list[int]]:
+    """Sort clip indices by duration and pack into VRAM-safe duration-capped batches."""
+    ordered = sorted(indices, key=lambda i: float(items[i].get("duration", 3.0)))
+    batches: list[list[int]] = []
+    cur_b: list[int] = []
+    cur_max_dur = 0.0
+    for idx in ordered:
+        dur = max(1.0, float(items[idx].get("duration", 3.0)))
+        next_max = max(cur_max_dur, dur)
+        if cur_b and (len(cur_b) >= max_bs or next_max * (len(cur_b) + 1) > max_batch_seconds):
+            batches.append(cur_b)
+            cur_b = [idx]
+            cur_max_dur = dur
+        else:
+            cur_b.append(idx)
+            cur_max_dur = next_max
+    if cur_b:
+        batches.append(cur_b)
+    return batches
+
+
 def _read_wav_24k(wav_path: Path) -> np.ndarray:
     audio, sr = sf.read(wav_path, dtype="float32")
     if audio.ndim > 1:
@@ -699,9 +733,26 @@ def prepare_feature_cache(
         if pulled_meta is not None:
             return cache_dir
 
+    if hf_cache_repo:
+        # Resume from any partial shards already uploaded to HF Hub (at most 1 shard lost!)
+        pull_partial_feature_cache_from_hf(
+            repo_id=hf_cache_repo,
+            cache_key=resolved_key,
+            data_dir=root,
+            cache_dir=cache_dir,
+        )
+
     if not manifest_path.exists():
         msg = f"manifest.json not found in {root}. Run `voicepaw2 prepare` first."
         raise FileNotFoundError(msg)
+
+    if hf_cache_repo:
+        upload_cache_manifest_to_hf(
+            repo_id=hf_cache_repo,
+            cache_key=resolved_key,
+            manifest_path=manifest_path,
+            private=hf_private,
+        )
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     _speakers, items = _parse_manifest(manifest)
@@ -737,7 +788,6 @@ def prepare_feature_cache(
         nonlocal mel_n
         spk_id = int(item["speaker_id"])
         is_train = item["split"] == "train"
-        # Always compute speaker_profiles & f0 stats for BOTH train & unseen_val speakers!
         if spk_id not in spk_c_sum:
             spk_c_sum[spk_id] = c_cpu.sum(dim=-1)
             spk_c_sq[spk_id] = c_cpu.pow(2).sum(dim=-1)
@@ -759,117 +809,148 @@ def prepare_feature_cache(
                 step_stride = max(1, c_cpu.shape[-1] // 24)
                 bank_pools.setdefault(spk_id, []).append(c_cpu[:, ::step_stride].transpose(0, 1))
 
-    # Split into already-cached vs pending items; sort pending by duration for minimal batch padding
-    pending_indices: list[int] = []
-    for idx, item in enumerate(items):
-        out_pt = cache_dir / f"{idx:06d}.pt"
-        if out_pt.exists():
-            cached = torch.load(out_pt, map_location="cpu", weights_only=False)
-            _accum_stats(
-                item,
-                cached["content"].float(),
-                cached["mel"].float(),
-                cached["f0"].float()[0],
-                cached["uv"].float()[0],
-            )
-        else:
-            pending_indices.append(idx)
-
-    pending_indices.sort(key=lambda i: float(items[i].get("duration", 0.0)))
+    # Process in deterministic contiguous shards (2500 clips each = ~2.5 min on L4).
+    # Each finished shard uploads immediately to HF Hub so preemption loses at most 1 shard!
+    shard_size = 2500
+    num_shards = max(1, math.ceil(len(items) / shard_size))
     rng = random.Random(42)
-    bs = max(1, int(cache_batch_size))
-    desc = f"Caching ({content_model.rsplit('/', maxsplit=1)[-1]} + {f0_backend}, bs={bs})"
+    max_bs = max(1, int(cache_batch_size))
+    max_batch_seconds = 48.0
+    desc = f"Caching ({content_model.rsplit('/', maxsplit=1)[-1]} + {f0_backend}, max_bs={max_bs})"
 
     with ThreadPoolExecutor(max_workers=4) as io_pool:
-        pbar = tqdm(total=len(pending_indices), desc=desc)
-        for b_start in range(0, len(pending_indices), bs):
-            batch_idxs = pending_indices[b_start : b_start + bs]
-            wav_paths = [root / items[i]["path"] for i in batch_idxs]
-            audios = list(io_pool.map(_read_wav_24k, wav_paths))
+        pbar = tqdm(total=len(items), desc=desc)
+        for shard_idx in range(num_shards):
+            s_lo = shard_idx * shard_size
+            s_hi = min(len(items), s_lo + shard_size)
+            shard_pending: list[int] = []
+            shard_paths: list[Path] = []
 
-            wav_tensors: list[Tensor] = []
-            feats_list: list[dict[str, Tensor]] = []
-            aug_wav_tensors: list[Tensor] = []
-            aug_mel_fallbacks: list[Tensor] = []
-            aug_positions: list[int] = []
+            for idx in range(s_lo, s_hi):
+                out_pt = cache_dir / f"{idx:06d}.pt"
+                shard_paths.append(out_pt)
+                if out_pt.exists():
+                    cached = torch.load(out_pt, map_location="cpu", weights_only=False)
+                    _accum_stats(
+                        items[idx],
+                        cached["content"].float(),
+                        cached["mel"].float(),
+                        cached["f0"].float()[0],
+                        cached["uv"].float()[0],
+                    )
+                    pbar.update(1)
+                else:
+                    shard_pending.append(idx)
 
-            for pos, (orig_idx, audio) in enumerate(zip(batch_idxs, audios, strict=True)):
-                item = items[orig_idx]
-                wav_t = torch.from_numpy(audio).to(dev)
-                feats = extract_prosody_93hz(
-                    wav_t.unsqueeze(0),
-                    mel_extractor=mel_ext,
-                    dsp_extractor=dsp_ext,
-                    swiftf0_extractor=sf0_ext,
-                    f0_backend=f0_backend,
-                )
-                wav_tensors.append(wav_t)
-                feats_list.append(feats)
+            batches = _build_duration_capped_batches(
+                shard_pending, items, max_bs=max_bs, max_batch_seconds=max_batch_seconds
+            )
 
-                if cache_formant_aug and item["split"] == "train":
-                    if item["is_female"]:
-                        f_ratio = rng.uniform(0.76, 0.92)
-                        t_db = rng.uniform(-6.0, -1.5)
-                    else:
-                        f_ratio = rng.uniform(1.06, 1.26)
-                        t_db = rng.uniform(1.5, 6.0)
+            for b_step, batch_idxs in enumerate(batches):
+                wav_paths = [root / items[i]["path"] for i in batch_idxs]
+                audios = list(io_pool.map(_read_wav_24k, wav_paths))
+
+                wav_tensors: list[Tensor] = []
+                feats_list: list[dict[str, Tensor]] = []
+                aug_wav_tensors: list[Tensor] = []
+                aug_mel_fallbacks: list[Tensor] = []
+                aug_positions: list[int] = []
+
+                for pos, (orig_idx, audio) in enumerate(zip(batch_idxs, audios, strict=True)):
+                    item = items[orig_idx]
+                    wav_t = torch.from_numpy(audio).to(dev)
+                    feats = extract_prosody_93hz(
+                        wav_t.unsqueeze(0),
+                        mel_extractor=mel_ext,
+                        dsp_extractor=dsp_ext,
+                        swiftf0_extractor=sf0_ext,
+                        f0_backend=f0_backend,
+                    )
+                    wav_tensors.append(wav_t)
+                    feats_list.append(feats)
+
+                    if not (cache_formant_aug and item["split"] == "train"):
+                        continue
+                    f_ratio = (
+                        rng.uniform(0.76, 0.92) if item["is_female"] else rng.uniform(1.06, 1.26)
+                    )
+                    t_db = rng.uniform(-6.0, -1.5) if item["is_female"] else rng.uniform(1.5, 6.0)
                     wav_aug = perturb_formant_pitch_wav(
                         wav_t.unsqueeze(0), formant_ratio=f_ratio, tilt_db=t_db
                     )
-                    # Add light input-only microphone noise so the model learns denoising!
                     wav_aug = _add_input_denoising_noise(wav_aug, rng)[0]
                     aug_wav_tensors.append(wav_aug)
                     if not use_pretrained:
                         aug_mel_fallbacks.append(mel_ext(wav_aug.unsqueeze(0))[0])
                     aug_positions.append(pos)
 
-            mel_fbs = [f["mel"][0] for f in feats_list] if not use_pretrained else None
-            content_native = content_ext.extract_batch_native(wav_tensors, mel_fallbacks=mel_fbs)
-
-            aug_native_map: dict[int, Tensor] = {}
-            if aug_wav_tensors:
-                aug_native = content_ext.extract_batch_native(
-                    aug_wav_tensors,
-                    mel_fallbacks=aug_mel_fallbacks if not use_pretrained else None,
+                mel_fbs = [f["mel"][0] for f in feats_list] if not use_pretrained else None
+                content_native = content_ext.extract_batch_native(
+                    wav_tensors, mel_fallbacks=mel_fbs
                 )
-                aug_native_map.update(dict(zip(aug_positions, aug_native, strict=True)))
 
-            for pos, orig_idx in enumerate(batch_idxs):
-                item = items[orig_idx]
-                feats = feats_list[pos]
-                c_nat = content_native[pos]
-                payload: dict[str, Any] = {
-                    "mel": feats["mel"][0].half().cpu(),
-                    "content": c_nat.half().cpu(),
-                    "f0": feats["f0"][0].float().cpu(),
-                    "uv": feats["uv"][0].half().cpu(),
-                    "rms": feats["rms"][0].half().cpu(),
-                    "hnr": feats["hnr"][0].half().cpu(),
-                    "flux": feats["flux"][0].half().cpu(),
-                    "speaker_id": int(item["speaker_id"]),
-                    "speaker": str(item["speaker"]),
-                    "is_female": int(item["is_female"]),
-                    "split": str(item["split"]),
-                    "f0_log_mean": float(item["f0_log_mean"]),
-                    "f0_log_std": float(item["f0_log_std"]),
-                    "content_rate": "native",
-                }
-                if pos in aug_native_map:
-                    payload["content_aug"] = aug_native_map[pos].half().cpu()
+                aug_native_map: dict[int, Tensor] = {}
+                if aug_wav_tensors:
+                    aug_native = content_ext.extract_batch_native(
+                        aug_wav_tensors,
+                        mel_fallbacks=aug_mel_fallbacks if not use_pretrained else None,
+                    )
+                    aug_native_map.update(dict(zip(aug_positions, aug_native, strict=True)))
 
-                out_pt = cache_dir / f"{orig_idx:06d}.pt"
-                tmp_pt = cache_dir / f".{orig_idx:06d}.pt.tmp"
-                torch.save(payload, tmp_pt)
-                tmp_pt.replace(out_pt)
+                for pos, orig_idx in enumerate(batch_idxs):
+                    item = items[orig_idx]
+                    feats = feats_list[pos]
+                    c_nat = content_native[pos]
+                    payload: dict[str, Any] = {
+                        "mel": feats["mel"][0].half().cpu(),
+                        "content": c_nat.half().cpu(),
+                        "f0": feats["f0"][0].float().cpu(),
+                        "uv": feats["uv"][0].half().cpu(),
+                        "rms": feats["rms"][0].half().cpu(),
+                        "hnr": feats["hnr"][0].half().cpu(),
+                        "flux": feats["flux"][0].half().cpu(),
+                        "speaker_id": int(item["speaker_id"]),
+                        "speaker": str(item["speaker"]),
+                        "is_female": int(item["is_female"]),
+                        "split": str(item["split"]),
+                        "f0_log_mean": float(item["f0_log_mean"]),
+                        "f0_log_std": float(item["f0_log_std"]),
+                        "content_rate": "native",
+                    }
+                    if pos in aug_native_map:
+                        payload["content_aug"] = aug_native_map[pos].half().cpu()
 
-                _accum_stats(
-                    item,
-                    c_nat.float().cpu(),
-                    feats["mel"][0].float().cpu(),
-                    feats["f0"][0, 0].float().cpu(),
-                    feats["uv"][0, 0].float().cpu(),
+                    out_pt = cache_dir / f"{orig_idx:06d}.pt"
+                    tmp_pt = cache_dir / f".{orig_idx:06d}.pt.tmp"
+                    torch.save(payload, tmp_pt)
+                    tmp_pt.replace(out_pt)
+
+                    _accum_stats(
+                        item,
+                        c_nat.float().cpu(),
+                        feats["mel"][0].float().cpu(),
+                        feats["f0"][0, 0].float().cpu(),
+                        feats["uv"][0, 0].float().cpu(),
+                    )
+                del wav_tensors, feats_list, aug_wav_tensors, aug_mel_fallbacks
+                del content_native, aug_native_map
+                if dev.type == "cuda" and (b_step + 1) % 32 == 0:
+                    torch.cuda.empty_cache()
+                pbar.update(len(batch_idxs))
+
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+            shard_marker = cache_dir / f".part_{shard_idx:03d}.done"
+            if hf_cache_repo and not shard_marker.exists():
+                ok_s = upload_cache_shard_to_hf(
+                    repo_id=hf_cache_repo,
+                    cache_key=resolved_key,
+                    shard_idx=shard_idx,
+                    clip_paths=shard_paths,
+                    private=hf_private,
                 )
-            pbar.update(len(batch_idxs))
+                if ok_s:
+                    shard_marker.write_text("ok\n", encoding="utf-8")
         pbar.close()
 
     # Build per-speaker SourceProfile stats + clean SwiftF0 speaker F0 statistics
@@ -943,13 +1024,13 @@ def prepare_feature_cache(
         len(speaker_profiles),
     )
     if hf_cache_repo:
-        # Target ~1.5-2.0 GB shards automatically for large all_ja corpora
-        num_shards = max(8, min(32, len(items) // 2500 + 1))
-        push_feature_cache_to_hf(
+        # Shards uploaded incrementally; publish final metadata + atomic READY.json!
+        upload_cache_metadata_to_hf(
             repo_id=hf_cache_repo,
             cache_key=resolved_key,
             data_dir=root,
             cache_dir=cache_dir,
+            num_clips=len(items),
             num_shards=num_shards,
             private=hf_private,
         )

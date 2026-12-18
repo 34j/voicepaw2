@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
-"""Self-healing, zero-idle multi-GPU Google Colab training supervisor for voicepaw2.
+"""Detached, crash-proof, zero-idle multi-GPU Google Colab supervisor for voicepaw2.
 
-Uses the official persistent ``colab`` CLI (``~/.local/bin/colab``) so it is immune to
-Nix store garbage collection and works cleanly with any active Colab account.
+Design principles (built to survive unreliable Colab WebSockets, local Wi-Fi drops,
+PC shutdowns, and Colab GPU preemptions with near-zero lost work):
 
-Key guarantees:
-1. **Strict GPU verification & T4 kill+retry**: Every allocated runtime is verified via
-   ``nvidia-smi``; if Colab silently downgrades to T4 or wrong hardware, the VM is stopped
-   immediately and retried with backoff.
-2. **Zero-duplicate smart cache seeding**: Before allocating secondary GPUs (e.g. L4),
-   waits locally (0 CU burned!) until the primary GPU (A100) publishes ``READY.json`` to
-   the public HF feature-cache dataset repo (``437aewuh/voicepaw2-cache``). Secondary GPUs
-   then pull the pre-extracted 50 Hz cache in ~90s with zero repeated HuBERT work.
-3. **Zero-idle remote self-unassign (PC-off safe!)**: As soon as a Colab worker finishes
-   its assigned architectures and flushes final checkpoints/samples to HF Hub, the remote
-   VM calls ``google.colab.runtime.unassign()`` itself — guaranteeing zero idle CU burn
-   even when the local computer is powered off overnight.
-4. **Full persistence & local gallery sync**: Syncs checkpoints, TensorBoard events,
-   ``eval_history.jsonl``, and ``samples/`` (including ``samples/index.html``) to HF Hub
-   and locally into ``--local-out-dir``.
+1. **Detached `nohup` execution inside Colab**: The remote worker runs in its own session
+   (``start_new_session=True``) writing to ``/content/worker.log``. The local supervisor
+   NEVER holds an open streaming WebSocket; it polls status & log increments every 60s.
+   A local network/WebSocket blip NEVER kills a healthy running Colab VM!
+2. **Strict GPU verification & T4 kill+retry**: Every allocated VM is probed via
+   ``nvidia-smi``; silent T4 downgrades are stopped and retried immediately.
+3. **Incremental resumable public HF feature caching**: Each 2,500-clip shard (~2.5 min)
+   uploads to ``437aewuh/voicepaw2-cache`` as soon as it finishes. If Colab preempts a VM
+   mid-caching, the next VM pulls ``manifest.json`` + finished shards, skips already-cached
+   speakers, and resumes from the exact next shard (at most ~2.5 min lost, never 0%!).
+4. **Zero-duplicate cache seeding**: Secondary GPU (A100) waits locally at ``0 CU`` until
+   primary GPU (L4) publishes ``READY.json`` to ``437aewuh/voicepaw2-cache``.
+5. **Zero-idle remote self-unassign (PC-off safe!)**: On clean completion, the remote VM
+   flushes final checkpoints/samples to HF Hub and calls ``google.colab.runtime.unassign()``
+   itself so CUs stop billing immediately even when your PC is powered off.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -89,22 +90,12 @@ def _run(
         )
 
 
-def _is_wrong_gpu(hardware: str, gpu_name: str) -> bool:
-    hw_u = hardware.upper()
-    gpu_u = gpu_name.upper()
-    return (
-        "T4" in gpu_u
-        or "CPU" in gpu_u
-        or gpu_u in {"", "NONE", "UNKNOWN"}
-        or (hw_u == "A100" and "A100" not in gpu_u)
-        or (hw_u == "L4" and "L4" not in gpu_u)
-    )
-
-
-def _exec_snippet(colab_bin: str, session: str, code: str, *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
-    """Execute a small Python snippet via `colab exec -s <session> -f <tmp.py>`."""
+def _exec_snippet(
+    colab_bin: str, session: str, code: str, *, timeout: float = 45.0
+) -> subprocess.CompletedProcess[str]:
+    """Execute a short Python snippet via `colab exec -s <session> -f <tmp.py>`."""
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".py", prefix="vp2_probe_", delete=False, encoding="utf-8"
+        mode="w", suffix=".py", prefix="vp2_snip_", delete=False, encoding="utf-8"
     ) as tf:
         tf.write(code)
         p = Path(tf.name)
@@ -117,6 +108,18 @@ def _exec_snippet(colab_bin: str, session: str, code: str, *, timeout: float = 6
         p.unlink(missing_ok=True)
 
 
+def _is_wrong_gpu(hardware: str, gpu_name: str) -> bool:
+    hw_u = hardware.upper()
+    gpu_u = gpu_name.upper()
+    return (
+        "T4" in gpu_u
+        or "CPU" in gpu_u
+        or gpu_u in {"", "NONE", "UNKNOWN"}
+        or (hw_u == "A100" and "A100" not in gpu_u)
+        or (hw_u == "L4" and "L4" not in gpu_u)
+    )
+
+
 def _probe_remote_gpu(colab_bin: str, session: str) -> tuple[str, int | None]:
     code = (
         "import subprocess\n"
@@ -124,7 +127,7 @@ def _probe_remote_gpu(colab_bin: str, session: str) -> tuple[str, int | None]:
         "'--format=csv,noheader,nounits'], text=True).strip().splitlines()[0]\n"
         "print('GPU_PROBE:' + out)\n"
     )
-    for attempt in range(2):
+    for attempt in range(3):
         res = _exec_snippet(colab_bin, session, code, timeout=45.0)
         combined = f"{res.stdout}\n{res.stderr}"
         for line in combined.splitlines():
@@ -136,8 +139,8 @@ def _probe_remote_gpu(colab_bin: str, session: str) -> tuple[str, int | None]:
                         return name.strip(), int(float(mem_s.strip()))
                     except ValueError:
                         return name.strip(), None
-        if attempt == 0:
-            time.sleep(5.0)
+        if attempt < 2:
+            time.sleep(6.0)
     return "UNKNOWN", None
 
 
@@ -151,7 +154,10 @@ def _stop_session(colab_bin: str, session: str, worker: str) -> None:
     if res.returncode == 0:
         _log(worker, f"Stopped Colab session '{session}'.")
     else:
-        _log(worker, f"stop('{session}') rc={res.returncode}: {(res.stderr or res.stdout).strip()[:160]}")
+        _log(
+            worker,
+            f"stop('{session}') rc={res.returncode}: {(res.stderr or res.stdout).strip()[:160]}",
+        )
 
 
 def _hf_cache_ready(repo_id: str, cache_key: str, token: str | None) -> bool:
@@ -159,13 +165,13 @@ def _hf_cache_ready(repo_id: str, cache_key: str, token: str | None) -> bool:
         return False
     try:
         files = HfApi(token=token).list_repo_files(repo_id=repo_id, repo_type="dataset")
-        return f"{cache_key}/READY.json" in files
     except (HfHubHTTPError, OSError):
         return False
+    else:
+        return f"{cache_key}/READY.json" in files
 
 
 def _arch_step_on_hf(repo_id: str, arch_path: str, token: str | None) -> int:
-    """Return step count recorded in HF Hub `latest_state.pt` if present (0 otherwise)."""
     if not repo_id:
         return 0
     try:
@@ -216,7 +222,6 @@ def _sync_from_hf_to_local(
     token: str | None,
     worker: str,
 ) -> None:
-    """Mirror latest checkpoints, TB events, eval_history & audio gallery from HF Hub locally."""
     if not hf_repo:
         return
     api = HfApi(token=token)
@@ -258,14 +263,14 @@ def _sync_from_hf_to_local(
     _log(worker, f"Mirrored latest HF artifacts for {archs} -> {local_out_dir}")
 
 
-def _build_remote_python_script(
+def _build_remote_worker_py(
     *,
     archs: list[str],
     args: argparse.Namespace,
     hf_token: str,
     cache_key: str,
 ) -> str:
-    """Build self-contained Python script executed inside Colab kernel (PC-off safe!)."""
+    """Build self-contained Python worker launched detached via `nohup` inside Colab."""
     cfg_payload = {
         "repo_url": args.repo_url,
         "archs": archs,
@@ -295,15 +300,16 @@ def _build_remote_python_script(
         "self_unassign": args.self_unassign,
     }
     cfg_json = json.dumps(cfg_payload)
-    # Build safe standalone Python script that runs in Colab, flushes HF Hub, and self-unassigns!
-    return f"""
-import json, os, shutil, subprocess, sys, time
+    return f"""#!/usr/bin/env python3
+import json, os, shutil, subprocess, sys, time, traceback
 from pathlib import Path
 
 os.environ["HF_TOKEN"] = {hf_token!r}
 os.environ["PYTHONUNBUFFERED"] = "1"
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
 cfg = json.loads({cfg_json!r})
+rc_path = Path("/content/worker.rc")
+rc_path.unlink(missing_ok=True)
 
 def run(cmd, check=True):
     print(">>> " + " ".join(cmd), flush=True)
@@ -316,120 +322,258 @@ def run(cmd, check=True):
         raise RuntimeError(f"Command failed (rc={{rc}}): {{cmd}}")
     return rc
 
-# 1) Install latest voicepaw2[full] from GitHub
-run(["pip", "install", "-q", "--upgrade", "pip"])
-run(["pip", "install", "-q", f"voicepaw2[full] @ git+{{cfg['repo_url']}}"])
+try:
+    # 1) Install latest voicepaw2[full] + hf_xet from GitHub
+    run(["pip", "install", "-q", "--upgrade", "pip"])
+    run(["pip", "install", "-q", "hf_xet", f"voicepaw2[full] @ git+{{cfg['repo_url']}}"])
 
-data_dir = Path("/content/data/genshin_ja")
-out_dir = Path("/content/runs/voicepaw2")
-data_dir.mkdir(parents=True, exist_ok=True)
-out_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = Path("/content/data/genshin_ja")
+    out_dir = Path("/content/runs/voicepaw2")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-# 2) Pull public HF feature cache (or build + upload once if missing!)
-from voicepaw2.content import content_cache_subdir, _local_cache_complete
-from voicepaw2.hf_sync import pull_feature_cache_from_hf
+    # 2) Pull complete OR partial resumable feature cache from HF Hub!
+    from voicepaw2.content import content_cache_subdir, _local_cache_complete
+    from voicepaw2.data.genshin import restore_missing_wavs_for_manifest
+    from voicepaw2.hf_sync import pull_feature_cache_from_hf, pull_partial_feature_cache_from_hf
 
-cache_dir = content_cache_subdir(
-    data_dir,
-    cfg["content_model"],
-    use_pretrained=True,
-    f0_backend=cfg["f0_backend"],
-)
-have_cache = _local_cache_complete(
-    manifest_path=data_dir / "manifest.json",
-    cache_dir=cache_dir,
-    use_pretrained=True,
-    content_model=cfg["content_model"],
-    f0_backend=cfg["f0_backend"],
-) is not None
-
-if not have_cache and cfg["hf_cache_repo"]:
-    have_cache = pull_feature_cache_from_hf(
-        repo_id=cfg["hf_cache_repo"],
-        cache_key=cfg["hf_cache_key"],
-        data_dir=data_dir,
-        cache_dir=cache_dir,
+    cache_dir = content_cache_subdir(
+        data_dir,
+        cfg["content_model"],
+        use_pretrained=True,
+        f0_backend=cfg["f0_backend"],
     )
+    have_cache = _local_cache_complete(
+        manifest_path=data_dir / "manifest.json",
+        cache_dir=cache_dir,
+        use_pretrained=True,
+        content_model=cfg["content_model"],
+        f0_backend=cfg["f0_backend"],
+    ) is not None
 
-if not have_cache:
-    prep_cmd = [
-        "voicepaw2", "prepare",
-        "--output-dir", str(data_dir),
-        "--preset", cfg["preset"],
-        "--max-clips-per-speaker", str(cfg["max_clips_per_speaker"]),
-        "--clean-filter" if cfg["clean_filter"] else "--no-clean-filter",
-        "--cleanup-zips",
-    ]
-    run(prep_cmd)
-    cache_cmd = [
-        "voicepaw2", "cache",
-        "--data-dir", str(data_dir),
-        "--content-model", cfg["content_model"],
-        "--f0-backend", cfg["f0_backend"],
-        "--cache-batch-size", str(cfg["cache_batch_size"]),
-    ]
-    if cfg["hf_cache_repo"]:
-        cache_cmd += [
-            "--hf-cache-repo", cfg["hf_cache_repo"],
-            "--hf-cache-key", cfg["hf_cache_key"],
-            "--no-hf-private",
+    if not have_cache and cfg["hf_cache_repo"]:
+        have_cache = pull_feature_cache_from_hf(
+            repo_id=cfg["hf_cache_repo"],
+            cache_key=cfg["hf_cache_key"],
+            data_dir=data_dir,
+            cache_dir=cache_dir,
+        )
+
+    if not have_cache:
+        if cfg["hf_cache_repo"]:
+            pulled = pull_partial_feature_cache_from_hf(
+                repo_id=cfg["hf_cache_repo"],
+                cache_key=cfg["hf_cache_key"],
+                data_dir=data_dir,
+                cache_dir=cache_dir,
+            )
+            print(f"Partial HF cache resume: extracted {{pulled}} existing shard(s).", flush=True)
+
+        if (data_dir / "manifest.json").exists():
+            # Resume cleanly: download ONLY speakers that still have uncached clips!
+            n_restored = restore_missing_wavs_for_manifest(
+                data_dir,
+                cache_dir,
+                preset=cfg["preset"],
+                max_clips_per_speaker=int(cfg["max_clips_per_speaker"]),
+                clean_filter=bool(cfg["clean_filter"]),
+                cleanup_zips=True,
+            )
+            print(f"Restored raw wavs for {{n_restored}} uncached speakers.", flush=True)
+        else:
+            prep_cmd = [
+                "voicepaw2", "prepare",
+                "--output-dir", str(data_dir),
+                "--preset", cfg["preset"],
+                "--max-clips-per-speaker", str(cfg["max_clips_per_speaker"]),
+                "--clean-filter" if cfg["clean_filter"] else "--no-clean-filter",
+                "--cleanup-zips",
+            ]
+            run(prep_cmd)
+
+        cache_cmd = [
+            "voicepaw2", "cache",
+            "--data-dir", str(data_dir),
+            "--content-model", cfg["content_model"],
+            "--f0-backend", cfg["f0_backend"],
+            "--cache-batch-size", str(cfg["cache_batch_size"]),
         ]
-    run(cache_cmd)
-    # Free raw wav disk space once 50 Hz cache is safely built & published!
-    wav_dir = data_dir / "wavs"
-    if wav_dir.exists() and (cache_dir / "cache_meta.json").exists():
-        shutil.rmtree(wav_dir, ignore_errors=True)
-        print("Cleaned up temporary raw wavs/ after caching.", flush=True)
+        if cfg["hf_cache_repo"]:
+            cache_cmd += [
+                "--hf-cache-repo", cfg["hf_cache_repo"],
+                "--hf-cache-key", cfg["hf_cache_key"],
+                "--no-hf-private",
+            ]
+        run(cache_cmd)
+        wav_dir = data_dir / "wavs"
+        if wav_dir.exists() and (cache_dir / "cache_meta.json").exists():
+            shutil.rmtree(wav_dir, ignore_errors=True)
+            print("Cleaned up temporary raw wavs/ after caching.", flush=True)
 
-# 3) Train each assigned architecture sequentially with auto-batch & HF auto-sync
-for arch in cfg["archs"]:
-    cmd = [
-        "voicepaw2", "train",
-        "--data-dir", str(data_dir),
-        "--output-dir", str(out_dir),
-        "--arch", arch,
-        "--max-steps", str(cfg["steps_per_arch"]),
-        "--segment-frames", str(cfg["segment_frames"]),
-        "--batch-size", str(cfg["batch_size"]),
-        "--auto-batch-size",
-        "--max-batch-size", str(cfg["max_batch_size"]),
-        "--no-compile-model",
-        "--num-workers", str(cfg["num_workers"]),
-        "--optimizer", cfg["optimizer"],
-        "--flow-param", cfg["flow_param"],
-        "--val-ode-solver", cfg["val_ode_solver"],
-        "--hf-boost", str(cfg["hf_boost"]),
-        "--val-every", str(cfg["val_every"]),
-        "--save-every", str(cfg["save_every"]),
-        "--content-model", cfg["content_model"],
-        "--f0-backend", cfg["f0_backend"],
-        "--ram-cache", cfg["ram_cache"],
-        "--resume",
-    ]
-    if cfg["residual_mode"]:
-        cmd.append("--residual-mode")
-    else:
-        cmd.append("--no-residual-mode")
-    if cfg["hf_repo"]:
-        cmd += ["--hf-repo", cfg["hf_repo"]]
-    if cfg["hf_subdir"]:
-        cmd += ["--hf-subdir", cfg["hf_subdir"]]
-    if cfg["hf_cache_repo"]:
-        cmd += ["--hf-cache-repo", cfg["hf_cache_repo"], "--hf-cache-key", cfg["hf_cache_key"]]
-    run(cmd)
+    # 3) Train each assigned architecture sequentially with auto-batch & HF auto-sync
+    for arch in cfg["archs"]:
+        cmd = [
+            "voicepaw2", "train",
+            "--data-dir", str(data_dir),
+            "--output-dir", str(out_dir),
+            "--arch", arch,
+            "--max-steps", str(cfg["steps_per_arch"]),
+            "--segment-frames", str(cfg["segment_frames"]),
+            "--batch-size", str(cfg["batch_size"]),
+            "--auto-batch-size",
+            "--max-batch-size", str(cfg["max_batch_size"]),
+            "--no-compile-model",
+            "--num-workers", str(cfg["num_workers"]),
+            "--optimizer", cfg["optimizer"],
+            "--flow-param", cfg["flow_param"],
+            "--val-ode-solver", cfg["val_ode_solver"],
+            "--hf-boost", str(cfg["hf_boost"]),
+            "--val-every", str(cfg["val_every"]),
+            "--save-every", str(cfg["save_every"]),
+            "--content-model", cfg["content_model"],
+            "--f0-backend", cfg["f0_backend"],
+            "--ram-cache", cfg["ram_cache"],
+            "--resume",
+        ]
+        cmd.append("--residual-mode" if cfg["residual_mode"] else "--no-residual-mode")
+        if cfg["hf_repo"]:
+            cmd += ["--hf-repo", cfg["hf_repo"]]
+        if cfg["hf_subdir"]:
+            cmd += ["--hf-subdir", cfg["hf_subdir"]]
+        if cfg["hf_cache_repo"]:
+            cmd += ["--hf-cache-repo", cfg["hf_cache_repo"], "--hf-cache-key", cfg["hf_cache_key"]]
+        run(cmd)
 
-print("WORKER_DONE", flush=True)
-time.sleep(3)
-
-# 4) Zero-idle self-unassign: terminates Colab VM immediately even if local PC is shut down!
-if cfg["self_unassign"]:
-    print("Self-unassigning Colab runtime to prevent idle CU burn...", flush=True)
-    try:
-        from google.colab import runtime
-        runtime.unassign()
-    except Exception as exc:
-        print(f"google.colab.runtime.unassign unavailable ({{exc}})", flush=True)
+    rc_path.write_text("0\\n", encoding="utf-8")
+    print("WORKER_DONE", flush=True)
+    time.sleep(5)
+    if cfg["self_unassign"]:
+        print("Self-unassigning Colab runtime to prevent idle CU burn...", flush=True)
+        try:
+            from google.colab import runtime
+            runtime.unassign()
+        except Exception as exc:
+            print(f"google.colab.runtime.unassign unavailable ({{exc}})", flush=True)
+except Exception:
+    traceback.print_exc()
+    rc_path.write_text("1\\n", encoding="utf-8")
+    sys.exit(1)
 """
+
+
+def _launch_detached_remote(
+    colab_bin: str,
+    session: str,
+    worker_py: str,
+) -> tuple[bool, str]:
+    """Start `/content/run_worker.py` detached inside Colab (or confirm already running)."""
+    b64 = base64.b64encode(worker_py.encode("utf-8")).decode("ascii")
+    launcher = f"""
+import base64, os, subprocess
+from pathlib import Path
+
+pid_file = Path("/content/worker.pid")
+if pid_file.exists():
+    try:
+        pid = int(pid_file.read_text().strip())
+        os.kill(pid, 0)
+        print(f"LAUNCH_STATUS:ALREADY_RUNNING:{{pid}}")
+        raise SystemExit(0)
+    except (ValueError, OSError):
+        pass
+
+script = Path("/content/run_worker.py")
+script.write_bytes(base64.b64decode({b64!r}))
+log_f = open("/content/worker.log", "ab")
+proc = subprocess.Popen(
+    ["python3", "-u", str(script)],
+    stdout=log_f,
+    stderr=subprocess.STDOUT,
+    stdin=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+)
+pid_file.write_text(str(proc.pid) + "\\n", encoding="utf-8")
+print(f"LAUNCH_STATUS:STARTED:{{proc.pid}}")
+"""
+    res = _exec_snippet(colab_bin, session, launcher, timeout=45.0)
+    combined = f"{res.stdout}\n{res.stderr}"
+    for line in combined.splitlines():
+        if "LAUNCH_STATUS:" in line:
+            return True, line.split("LAUNCH_STATUS:", 1)[1].strip()
+    return False, combined.strip()[-300:]
+
+
+def _poll_detached_remote(
+    colab_bin: str,
+    session: str,
+    log_offset: int,
+) -> tuple[bool, bool, int | None, int, str]:
+    """Poll remote detached worker.
+
+    Returns ``(poll_ok, alive, exit_rc, new_offset, new_log_chunk)``.
+    """
+    poll_code = f"""
+import os
+from pathlib import Path
+
+pid_file = Path("/content/worker.pid")
+rc_file = Path("/content/worker.rc")
+log_file = Path("/content/worker.log")
+
+alive = False
+if pid_file.exists():
+    try:
+        pid = int(pid_file.read_text().strip())
+        os.kill(pid, 0)
+        alive = True
+    except (ValueError, OSError):
+        alive = False
+
+rc_str = rc_file.read_text().strip() if rc_file.exists() else "NONE"
+off = {int(log_offset)}
+chunk = ""
+new_off = off
+if log_file.exists():
+    sz = log_file.stat().st_size
+    if off > sz:
+        off = 0
+    read_from = max(off, sz - 12000)
+    with log_file.open("rb") as fh:
+        fh.seek(read_from)
+        raw = fh.read()
+    new_off = read_from + len(raw)
+    chunk = raw.decode("utf-8", errors="replace")
+
+print(f"POLL_HDR:{{int(alive)}}:{{rc_str}}:{{new_off}}")
+if chunk:
+    print("POLL_LOG_BEGIN")
+    print(chunk, end="" if chunk.endswith("\\n") else "\\n")
+    print("POLL_LOG_END")
+"""
+    res = _exec_snippet(colab_bin, session, poll_code, timeout=30.0)
+    if res.returncode != 0:
+        return False, True, None, log_offset, ""
+    out = res.stdout or ""
+    alive = True
+    exit_rc: int | None = None
+    new_off = log_offset
+    found_hdr = False
+    for line in out.splitlines():
+        if line.startswith("POLL_HDR:"):
+            parts = line.split(":")
+            if len(parts) >= 4:
+                found_hdr = True
+                alive = parts[1] == "1"
+                exit_rc = None if parts[2] == "NONE" else int(parts[2])
+                new_off = int(parts[3])
+            break
+    if not found_hdr:
+        return False, True, None, log_offset, ""
+    chunk = ""
+    if "POLL_LOG_BEGIN\n" in out and "\nPOLL_LOG_END" in out:
+        chunk = out.split("POLL_LOG_BEGIN\n", 1)[1].rsplit("\nPOLL_LOG_END", 1)[0]
+    return True, alive, exit_rc, new_off, chunk
 
 
 def _read_hf_token() -> str:
@@ -462,13 +606,20 @@ def _worker_loop(
         for arch in archs:
             arch_path = f"{args.hf_subdir.strip('/')}/{arch}" if args.hf_subdir else arch
             loc = _local_arch_step(local_out_dir, arch)
-            rem = _arch_step_on_hf(args.hf_repo or "", arch_path, hf_token) if loc < args.steps_per_arch else loc
+            rem = (
+                _arch_step_on_hf(args.hf_repo or "", arch_path, hf_token)
+                if loc < args.steps_per_arch
+                else loc
+            )
             if max(loc, rem) < args.steps_per_arch:
                 return False
         return True
 
     if _all_done():
-        _log(worker, f"All assigned architectures {archs} already reached {args.steps_per_arch} steps!")
+        _log(
+            worker,
+            f"All assigned architectures {archs} already reached {args.steps_per_arch} steps!",
+        )
         _sync_from_hf_to_local(
             hf_repo=args.hf_repo or "",
             hf_subdir=args.hf_subdir,
@@ -479,14 +630,14 @@ def _worker_loop(
         )
         return
 
-    # Secondary GPU waits locally (0 CU burned!) until primary GPU publishes public feature cache!
+    # Secondary GPU waits locally (0 CU!) until primary GPU publishes public feature cache!
     if wait_for_cache and args.hf_cache_repo:
         while not _hf_cache_ready(args.hf_cache_repo, cache_key, hf_token):
             _log(
                 worker,
                 f"Waiting locally (0 CU!) for public feature cache '{cache_key}' on {args.hf_cache_repo}...",
             )
-            time.sleep(45.0)
+            time.sleep(60.0)
         _log(worker, f"Public feature cache '{cache_key}' is READY! Allocating {hardware} now.")
 
     while not _all_done():
@@ -495,25 +646,77 @@ def _worker_loop(
             _log(worker, f"Exceeded max_retries={args.max_retries}; stopping worker.")
             return
 
-        # Allocate or attach to session
-        existing_session = _session_exists(colab_bin, session_name)
-        if not existing_session:
+        if not _session_exists(colab_bin, session_name):
             _log(worker, f"Attempt {attempt}: allocating {hardware} session '{session_name}'...")
-            new_cmd = [colab_bin, "new", "-s", session_name, "--gpu", hardware]
-            res = _run(new_cmd, timeout=180.0)
+            res = _run([colab_bin, "new", "-s", session_name, "--gpu", hardware], timeout=180.0)
             if res.returncode != 0:
-                _log(worker, f"Allocation failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:220]}")
-                time.sleep(min(180.0, 20.0 * attempt))
-                continue
-        else:
-            # Session already exists (e.g. local PC rebooted while Colab kept training!)
-            # Probe briefly; if kernel is busy running our training cell, wait & mirror HF!
-            probe = _exec_snippet(colab_bin, session_name, "print('IDLE_OK')\n", timeout=12.0)
-            if "IDLE_OK" not in (probe.stdout or ""):
                 _log(
                     worker,
-                    f"Existing session '{session_name}' is actively running; polling HF Hub instead of duplicating.",
+                    f"Allocation failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:220]}",
                 )
+                time.sleep(min(180.0, 20.0 * attempt))
+                continue
+
+        gpu_name, vram_mib = _probe_remote_gpu(colab_bin, session_name)
+        _log(worker, f"Allocated GPU: {gpu_name} ({vram_mib} MiB)")
+        if _is_wrong_gpu(hardware, gpu_name):
+            _log(
+                worker,
+                f"SILENT DOWNGRADE DETECTED (wanted {hardware}, got {gpu_name}) — killing & retrying!",
+            )
+            _stop_session(colab_bin, session_name, worker)
+            time.sleep(min(120.0, 15.0 * attempt))
+            continue
+
+        worker_py = _build_remote_worker_py(
+            archs=archs,
+            args=args,
+            hf_token=hf_token,
+            cache_key=cache_key,
+        )
+        ok_launch, launch_msg = _launch_detached_remote(colab_bin, session_name, worker_py)
+        if not ok_launch:
+            _log(worker, f"Detached launch failed ({launch_msg}); checking session before retry...")
+            time.sleep(30.0)
+            continue
+        _log(worker, f"Detached remote worker active ({launch_msg}) for {archs} on {gpu_name}!")
+
+        log_offset = 0
+        last_sync = time.monotonic()
+        consec_poll_fails = 0
+        done_seen = False
+
+        while True:
+            time.sleep(args.poll_interval)
+            poll_ok, alive, exit_rc, log_offset, chunk = _poll_detached_remote(
+                colab_bin, session_name, log_offset
+            )
+            if poll_ok:
+                consec_poll_fails = 0
+                if chunk:
+                    # Print only clean concise lines (collapse tqdm spam to last 3 progress lines)
+                    lines = [ln.rstrip() for ln in chunk.splitlines() if ln.strip()]
+                    prog = [ln for ln in lines if "%|" in ln]
+                    non_prog = [ln for ln in lines if "%|" not in ln]
+                    for ln in non_prog[-20:]:
+                        print(f"[{worker}] {ln}", flush=True)
+                    for ln in prog[-2:]:
+                        print(f"[{worker}] {ln}", flush=True)
+                    if "WORKER_DONE" in chunk:
+                        done_seen = True
+            else:
+                consec_poll_fails += 1
+                # NEVER kill a running Colab VM on a transient local WebSocket/DNS drop!
+                if _session_exists(colab_bin, session_name):
+                    _log(
+                        worker,
+                        f"Transient poll blip #{consec_poll_fails} (Colab VM still alive — NOT stopping!).",
+                    )
+                    continue
+                _log(worker, "Colab VM disappeared/preempted on server; will reallocate & resume!")
+                break
+
+            if time.monotonic() - last_sync >= args.sync_interval:
                 _sync_from_hf_to_local(
                     hf_repo=args.hf_repo or "",
                     hf_subdir=args.hf_subdir,
@@ -522,65 +725,12 @@ def _worker_loop(
                     token=hf_token,
                     worker=worker,
                 )
-                time.sleep(90.0)
-                continue
+                last_sync = time.monotonic()
 
-        # Verify actual GPU — kill & retry immediately on silent T4 downgrade!
-        gpu_name, vram_mib = _probe_remote_gpu(colab_bin, session_name)
-        _log(worker, f"Allocated GPU: {gpu_name} ({vram_mib} MiB)")
-        if _is_wrong_gpu(hardware, gpu_name):
-            _log(worker, f"SILENT DOWNGRADE DETECTED (wanted {hardware}, got {gpu_name}) — killing & retrying!")
-            _stop_session(colab_bin, session_name, worker)
-            time.sleep(min(120.0, 15.0 * attempt))
-            continue
+            if not alive:
+                _log(worker, f"Remote worker exited (exit_rc={exit_rc}, done_seen={done_seen}).")
+                break
 
-        # Launch training via `colab exec --timeout 0 --file <tmp.py>` (streams output live!)
-        remote_py = _build_remote_python_script(
-            archs=archs,
-            args=args,
-            hf_token=hf_token,
-            cache_key=cache_key,
-        )
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", prefix=f"vp2_{session_name}_", delete=False, encoding="utf-8"
-        ) as tf:
-            tf.write(remote_py)
-            script_path = Path(tf.name)
-
-        _log(worker, f"Launching training for {archs} on {gpu_name} (preset={args.preset}, steps={args.steps_per_arch})...")
-        done_seen = False
-        try:
-            proc = subprocess.Popen(
-                [colab_bin, "exec", "-s", session_name, "--timeout", "0", "--file", str(script_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            assert proc.stdout is not None
-            last_sync = time.monotonic()
-            for line in proc.stdout:
-                stripped = line.rstrip("\n")
-                if stripped:
-                    print(f"[{worker}] {stripped}", flush=True)
-                if "WORKER_DONE" in stripped:
-                    done_seen = True
-                if time.monotonic() - last_sync >= args.sync_interval:
-                    _sync_from_hf_to_local(
-                        hf_repo=args.hf_repo or "",
-                        hf_subdir=args.hf_subdir,
-                        archs=archs,
-                        local_out_dir=local_out_dir,
-                        token=hf_token,
-                        worker=worker,
-                    )
-                    last_sync = time.monotonic()
-            rc = proc.wait()
-            _log(worker, f"Remote exec exited (rc={rc}, done_seen={done_seen}).")
-        finally:
-            script_path.unlink(missing_ok=True)
-
-        # Final local mirror from HF Hub
         _sync_from_hf_to_local(
             hf_repo=args.hf_repo or "",
             hf_subdir=args.hf_subdir,
@@ -590,28 +740,33 @@ def _worker_loop(
             worker=worker,
         )
 
-        if done_seen or _all_done():
+        if done_seen or exit_rc == 0 or _all_done():
             if _session_exists(colab_bin, session_name):
                 _stop_session(colab_bin, session_name, worker)
             _log(worker, f"Completed {archs} cleanly!")
             return
 
-        # Preempted or disconnected — stop stale session & retry cleanly (auto-resumes from HF Hub!)
+        # Only stop/recreate if the remote process genuinely failed (never on healthy poll blips)
         if _session_exists(colab_bin, session_name):
             _stop_session(colab_bin, session_name, worker)
         time.sleep(30.0)
 
 
 def main() -> None:
+    """Run detached multi-GPU Colab training supervisor."""
     parser = argparse.ArgumentParser(
-        description="Self-healing, zero-idle multi-GPU Colab trainer for voicepaw2."
+        description="Detached, crash-proof, zero-idle multi-GPU Colab trainer for voicepaw2."
     )
     parser.add_argument("--colab-bin", default=None, help="Explicit path to `colab` CLI.")
     parser.add_argument("--repo-url", default="https://github.com/34j/voicepaw2.git")
-    parser.add_argument("--preset", default="all_ja", choices=["compact", "balanced", "full_anime", "all_ja"])
-    parser.add_argument("--max-clips-per-speaker", type=int, default=650)
+    parser.add_argument(
+        "--preset", default="all_ja", choices=["compact", "balanced", "full_anime", "all_ja"]
+    )
+    parser.add_argument("--max-clips-per-speaker", type=int, default=500)
     parser.add_argument("--clean-filter", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--content-model", default="prj-beatrice/japanese-hubert-base-phoneme-ctc-v4")
+    parser.add_argument(
+        "--content-model", default="prj-beatrice/japanese-hubert-base-phoneme-ctc-v4"
+    )
     parser.add_argument("--f0-backend", default="swiftf0", choices=["swiftf0", "yin"])
     parser.add_argument("--flow-param", default="x1", choices=["x1", "v"])
     parser.add_argument("--val-ode-solver", default="heun", choices=["heun", "euler"])
@@ -637,6 +792,7 @@ def main() -> None:
     parser.add_argument("--hf-subdir", default="")
     parser.add_argument("--hf-cache-repo", default="437aewuh/voicepaw2-cache")
     parser.add_argument("--hf-cache-key", default="")
+    parser.add_argument("--poll-interval", type=int, default=60)
     parser.add_argument("--sync-interval", type=int, default=900)
     parser.add_argument("--max-retries", type=int, default=0)
     parser.add_argument("--self-unassign", action=argparse.BooleanOptionalAction, default=True)

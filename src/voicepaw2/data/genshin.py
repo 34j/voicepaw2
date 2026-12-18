@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import re
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
@@ -465,16 +466,24 @@ def _prepare_single_speaker(
         except (OSError, KeyError, ValueError, json.JSONDecodeError):
             pass
 
-    try:
-        zip_path = Path(
-            hf_hub_download(
-                repo_id=DATASET_REPO_ID,
-                repo_type="dataset",
-                filename=archive_rel,
+    zip_path: Path | None = None
+    for dl_attempt in range(1, 4):
+        try:
+            zip_path = Path(
+                hf_hub_download(
+                    repo_id=DATASET_REPO_ID,
+                    repo_type="dataset",
+                    filename=archive_rel,
+                )
             )
-        )
-    except (OSError, ValueError, RuntimeError) as exc:
-        logger.warning("Skipping speaker %s (download failed: %s)", speaker_name, exc)
+            break
+        except (OSError, ValueError, RuntimeError) as exc:
+            if dl_attempt < 3:
+                time.sleep(5.0 * dl_attempt)
+            else:
+                logger.warning("Skipping speaker %s (download failed: %s)", speaker_name, exc)
+                return None
+    if zip_path is None:
         return None
 
     clip_records: list[dict[str, Any]] = []
@@ -630,6 +639,89 @@ def _prepare_single_speaker(
         encoding="utf-8",
     )
     return meta, train_part, val_part, unseen_part
+
+
+def restore_missing_wavs_for_manifest(
+    output_dir: str | Path,
+    cache_dir: str | Path,
+    *,
+    preset: str = "all_ja",
+    target_sr: int = 24000,
+    max_clips_per_speaker: int = 650,
+    val_clips_per_speaker: int = 8,
+    min_duration: float = 1.2,
+    max_duration: float = 14.0,
+    clean_filter: bool = True,
+    min_11_500_mb: float = 45.0,
+    cleanup_zips: bool = True,
+    max_workers: int = 6,
+) -> int:
+    """Download ONLY speakers needed by uncached clips in an existing ``manifest.json``."""
+    out_root = Path(output_dir)
+    manifest_path = out_root / "manifest.json"
+    if not manifest_path.exists():
+        return 0
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    all_items: list[dict[str, Any]] = []
+    for split_name in ("train", "val", "unseen_val"):
+        all_items.extend(manifest.get(split_name, []))
+
+    c_dir = Path(cache_dir)
+    needed_speakers: set[str] = set()
+    for idx, it in enumerate(all_items):
+        if (c_dir / f"{idx:06d}.pt").exists():
+            continue
+        if not (out_root / it["path"]).exists():
+            needed_speakers.add(str(it["speaker"]))
+
+    if not needed_speakers:
+        return 0
+
+    logger.info(
+        "Resuming partial cache: restoring raw wavs for %d remaining speakers (skipping cached!).",
+        len(needed_speakers),
+    )
+    rel_map: dict[str, tuple[str, str]] = {}
+    if preset == "all_ja":
+        for name, rel_path, hint in discover_all_japanese_speakers(min_11_500_mb=min_11_500_mb):
+            rel_map[name] = (rel_path, hint)
+    spk_meta_map = {str(s["name"]): s for s in manifest.get("speakers", [])}
+    wav_root = out_root / "wavs"
+    wav_root.mkdir(parents=True, exist_ok=True)
+
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        futs = []
+        for spk_name in sorted(needed_speakers):
+            sm = spk_meta_map.get(spk_name, {})
+            rel_path, hint = rel_map.get(
+                spk_name,
+                (
+                    f"speaker-archives/Japanese/501-plus/{spk_name}.zip",
+                    str(sm.get("gender", "auto")),
+                ),
+            )
+            futs.append(
+                pool.submit(
+                    _prepare_single_speaker,
+                    spk_id=int(sm.get("speaker_id", 0)),
+                    speaker_name=spk_name,
+                    archive_rel=rel_path,
+                    gender_hint=hint,
+                    is_unseen=bool(sm.get("is_unseen", False)),
+                    out_root=out_root,
+                    wav_root=wav_root,
+                    target_sr=target_sr,
+                    max_clips_per_speaker=max_clips_per_speaker,
+                    val_clips_per_speaker=val_clips_per_speaker,
+                    min_duration=min_duration,
+                    max_duration=max_duration,
+                    clean_filter=clean_filter,
+                    cleanup_zips=cleanup_zips,
+                )
+            )
+        for fut in tqdm(as_completed(futs), total=len(futs), desc="Restoring missing speaker wavs"):
+            fut.result()
+    return len(needed_speakers)
 
 
 def prepare_genshin_dataset(

@@ -152,7 +152,7 @@ def _ctc_greedy_collapse(probs: Tensor) -> list[int]:
     out: list[int] = []
     prev = -1
     for tok in ids:
-        if tok != prev and tok != 0:
+        if tok not in {prev, 0}:
             out.append(int(tok))
         prev = int(tok)
     return out
@@ -605,8 +605,12 @@ class PerceptualVCEvaluator:
             sf.write(step_dir / f1_name, wav_1_np, BIGVGAN_SR)
 
             if exp_logger is not None and pair_idx < 4:
-                exp_logger.log_audio(f"val_vc_4step/{src_name}_to_{tgt_name}", wav_4_t, BIGVGAN_SR, step)
-                exp_logger.log_audio(f"val_vc_1step/{src_name}_to_{tgt_name}", wav_1_t, BIGVGAN_SR, step)
+                exp_logger.log_audio(
+                    f"val_vc_4step/{src_name}_to_{tgt_name}", wav_4_t, BIGVGAN_SR, step
+                )
+                exp_logger.log_audio(
+                    f"val_vc_1step/{src_name}_to_{tgt_name}", wav_1_t, BIGVGAN_SR, step
+                )
 
             # --- Acoustic forensics ---
             ac4 = compute_acoustic_forensics(wav_4_np, BIGVGAN_SR)
@@ -650,7 +654,7 @@ class PerceptualVCEvaluator:
                     p_src = sc["ctc_probs"]
                     t_min = min(p_src.shape[0], out_probs.shape[0])
                     if t_min >= 4:
-                        # Exclude CTC blank token (index 0) on active phoneme frames so silence/noise
+                        # Exclude CTC blank token (idx 0) on active phoneme frames so silence
                         # doesn't inflate cosine similarity!
                         p_s_nb = p_src[:t_min, 1:]
                         p_o_nb = out_probs[:t_min, 1:]
@@ -658,9 +662,7 @@ class PerceptualVCEvaluator:
                         if active_ph.sum() >= 3:
                             p_s_nb = p_s_nb[active_ph]
                             p_o_nb = p_o_nb[active_ph]
-                        cos_v = float(
-                            F.cosine_similarity(p_s_nb, p_o_nb, dim=-1).mean().item()
-                        )
+                        cos_v = float(F.cosine_similarity(p_s_nb, p_o_nb, dim=-1).mean().item())
                         accum["ctc_cos"].append(cos_v)
                     ctc_per_val = _normalized_edit_distance(
                         _ctc_greedy_collapse(p_src), _ctc_greedy_collapse(out_probs)
@@ -700,7 +702,9 @@ class PerceptualVCEvaluator:
                 o1_uv = uv_out1[0, 0].cpu().numpy() >= 0.5
                 b1 = ref_uv & o1_uv & (ref_f0 > 1.0) & (o1_f0 > 1.0)
                 if np.sum(b1) >= 6:
-                    accum["step1_f0_corr"].append(_pearson_corr(np.log(ref_f0[b1]), np.log(o1_f0[b1])))
+                    accum["step1_f0_corr"].append(
+                        _pearson_corr(np.log(ref_f0[b1]), np.log(o1_f0[b1]))
+                    )
 
             # RMS dynamics correlation
             win_len = BIGVGAN_HOP * 4
@@ -819,13 +823,15 @@ class PerceptualVCEvaluator:
         parts = [
             "<!doctype html><html><head><meta charset='utf-8'>",
             "<title>voicepaw2 Evaluation Gallery</title>",
-            "<style>body{font-family:system-ui,sans-serif;max-width:1200px;margin:24px auto;"
-            "padding:0 16px;background:#0f1117;color:#e6edf3}h1,h2{color:#fff}"
-            "table{width:100%;border-collapse:collapse;margin:12px 0 28px}"
-            "th,td{border:1px solid #30363d;padding:8px;text-align:left;font-size:13px}"
-            "th{background:#161b22}audio{width:210px;height:32px}"
-            ".badge{display:inline-block;padding:2px 8px;border-radius:10px;background:#1f6feb;"
-            "color:#fff;font-weight:600;margin-right:6px;font-size:12px}</style></head><body>",
+            (
+                "<style>body{font-family:system-ui,sans-serif;max-width:1200px;margin:24px auto;"
+                "padding:0 16px;background:#0f1117;color:#e6edf3}h1,h2{color:#fff}"
+                "table{width:100%;border-collapse:collapse;margin:12px 0 28px}"
+                "th,td{border:1px solid #30363d;padding:8px;text-align:left;font-size:13px}"
+                "th{background:#161b22}audio{width:210px;height:32px}"
+                ".badge{display:inline-block;padding:2px 8px;border-radius:10px;background:#1f6feb;"
+                "color:#fff;font-weight:600;margin-right:6px;font-size:12px}</style></head><body>"
+            ),
             f"<h1>voicepaw2 Audio Evaluation Gallery ({html.escape(out_dir.name)})</h1>",
         ]
         for rec in reversed(history[-12:]):
@@ -848,11 +854,13 @@ class PerceptualVCEvaluator:
                 badges.append(f"<span class='badge'>ctc_per={m['val/vc_ctc_per']:.3f}</span>")
             if "val/vc_f0_corr" in m:
                 badges.append(f"<span class='badge'>f0_corr={m['val/vc_f0_corr']:.3f}</span>")
-            parts.append(f"<h2>Step {st}</h2><div>{''.join(badges)}</div>")
-            parts.append(
-                "<table><tr><th>Pair</th><th>Source Male GT</th><th>Target Female GT</th>"
-                "<th>4-Step Studio</th><th>1-Step Realtime</th><th>Metrics</th></tr>"
-            )
+            parts.extend((
+                f"<h2>Step {st}</h2><div>{''.join(badges)}</div>",
+                (
+                    "<table><tr><th>Pair</th><th>Source Male GT</th><th>Target Female GT</th>"
+                    "<th>4-Step Studio</th><th>1-Step Realtime</th><th>Metrics</th></tr>"
+                ),
+            ))
             for row in rec.get("samples", []):
                 stat_bits = [f"flat={row['flatness']}"]
                 if row.get("bak_mos") is not None:
@@ -863,12 +871,18 @@ class PerceptualVCEvaluator:
                     stat_bits.append(f"simS={row['spk_src']}")
                 if row.get("f0_corr") is not None:
                     stat_bits.append(f"f0r={row['f0_corr']}")
+                src_lbl = html.escape(str(row["src"]))
+                tgt_lbl = html.escape(str(row["tgt"]))
+                s_wav = html.escape(str(row["src_wav"]))
+                t_wav = html.escape(str(row["tgt_wav"]))
+                w4 = html.escape(str(row["wav_4step"]))
+                w1 = html.escape(str(row["wav_1step"]))
                 parts.append(
-                    f"<tr><td><b>{html.escape(str(row['src']))} -> {html.escape(str(row['tgt']))}</b></td>"
-                    f"<td><audio controls preload='none' src='{html.escape(str(row['src_wav']))}'></audio></td>"
-                    f"<td><audio controls preload='none' src='{html.escape(str(row['tgt_wav']))}'></audio></td>"
-                    f"<td><audio controls preload='none' src='{html.escape(str(row['wav_4step']))}'></audio></td>"
-                    f"<td><audio controls preload='none' src='{html.escape(str(row['wav_1step']))}'></audio></td>"
+                    f"<tr><td><b>{src_lbl} -> {tgt_lbl}</b></td>"
+                    f"<td><audio controls preload='none' src='{s_wav}'></audio></td>"
+                    f"<td><audio controls preload='none' src='{t_wav}'></audio></td>"
+                    f"<td><audio controls preload='none' src='{w4}'></audio></td>"
+                    f"<td><audio controls preload='none' src='{w1}'></audio></td>"
                     f"<td>{', '.join(stat_bits)}</td></tr>"
                 )
             parts.append("</table>")

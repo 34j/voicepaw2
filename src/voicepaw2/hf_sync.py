@@ -318,6 +318,245 @@ def pull_feature_cache_from_hf(
     return ok
 
 
+def pull_partial_feature_cache_from_hf(
+    *,
+    repo_id: str,
+    cache_key: str,
+    data_dir: Path,
+    cache_dir: Path,
+    token: str | None = None,
+) -> int:
+    """Pull ``manifest.json`` and any already-uploaded ``part_*.tar`` shards to resume caching.
+
+    Returns the number of shards extracted (0 if nothing exists remotely yet).
+    """
+    resolved_token = token or os.environ.get("HF_TOKEN")
+    api = HfApi(token=resolved_token)
+    try:
+        files = set(api.list_repo_files(repo_id=repo_id, repo_type="dataset"))
+    except (HfHubHTTPError, OSError):
+        return 0
+
+    prefix = f"{cache_key}/"
+    remote_shards = sorted(
+        f for f in files if f.startswith(f"{prefix}shards/part_") and f.endswith(".tar")
+    )
+    has_manifest = f"{prefix}manifest.json" in files
+    if not has_manifest and not remote_shards:
+        return 0
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    patterns: list[str] = []
+    if has_manifest and not (data_dir / "manifest.json").exists():
+        patterns.append(f"{prefix}manifest.json")
+    for s_rel in remote_shards:
+        marker = cache_dir / f".{Path(s_rel).stem}.done"
+        if not marker.exists():
+            patterns.append(s_rel)
+    if not patterns:
+        return len(remote_shards)
+
+    logger.info(
+        "Resuming partial HF feature cache '%s': downloading %d files...",
+        cache_key,
+        len(patterns),
+    )
+    with tempfile.TemporaryDirectory(prefix="vp2_cache_partial_") as tmp:
+        try:
+            dl_root = Path(
+                snapshot_download(
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    allow_patterns=patterns,
+                    local_dir=tmp,
+                    token=resolved_token,
+                    max_workers=6,
+                )
+            )
+        except (HfHubHTTPError, OSError) as exc:
+            logger.warning("Partial HF cache pull failed (%s); continuing locally.", exc)
+            return 0
+
+        src_root = dl_root / cache_key
+        m_src = src_root / "manifest.json"
+        if m_src.exists() and not (data_dir / "manifest.json").exists():
+            shutil.copy2(m_src, data_dir / "manifest.json")
+
+        shard_files = sorted((src_root / "shards").glob("part_*.tar"))
+
+        def _extract_one(tar_path: Path) -> None:
+            with tarfile.open(tar_path, "r") as tf:
+                tf.extractall(cache_dir, filter="data")
+            (cache_dir / f".{tar_path.stem}.done").write_text("ok\n", encoding="utf-8")
+
+        if shard_files:
+            with ThreadPoolExecutor(max_workers=min(6, len(shard_files))) as ex:
+                list(ex.map(_extract_one, shard_files))
+        return len(shard_files)
+
+
+def upload_cache_manifest_to_hf(
+    *,
+    repo_id: str,
+    cache_key: str,
+    manifest_path: Path,
+    private: bool = False,
+    token: str | None = None,
+) -> bool:
+    """Upload ``manifest.json`` early so interrupted caching runs keep identical clip IDs."""
+    resolved_token = token or os.environ.get("HF_TOKEN")
+    api = HfApi(token=resolved_token)
+    try:
+        api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True)
+        existing = set(api.list_repo_files(repo_id=repo_id, repo_type="dataset"))
+        rel = f"{cache_key}/manifest.json"
+        if rel in existing:
+            return True
+        api.upload_file(
+            path_or_fileobj=str(manifest_path),
+            path_in_repo=rel,
+            repo_id=repo_id,
+            repo_type="dataset",
+            commit_message=f"cache({cache_key}): manifest.json",
+        )
+    except (HfHubHTTPError, OSError) as exc:
+        logger.warning("Early manifest upload failed (%s); continuing.", exc)
+        return False
+    else:
+        return True
+
+
+def upload_cache_shard_to_hf(
+    *,
+    repo_id: str,
+    cache_key: str,
+    shard_idx: int,
+    clip_paths: list[Path],
+    private: bool = False,
+    token: str | None = None,
+) -> bool:
+    """Pack and upload a single completed shard ``part_{shard_idx:03d}.tar`` immediately."""
+    if not clip_paths:
+        return True
+    resolved_token = token or os.environ.get("HF_TOKEN")
+    api = HfApi(token=resolved_token)
+    shard_rel = f"{cache_key}/shards/part_{shard_idx:03d}.tar"
+    try:
+        api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True)
+        existing = set(api.list_repo_files(repo_id=repo_id, repo_type="dataset"))
+        if shard_rel in existing:
+            return True
+    except (HfHubHTTPError, OSError):
+        pass
+
+    with tempfile.TemporaryDirectory(prefix=f"vp2_shard_{shard_idx:03d}_") as tmp:
+        tar_path = Path(tmp) / f"part_{shard_idx:03d}.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            for p in clip_paths:
+                if p.exists():
+                    tf.add(p, arcname=p.name)
+        size_mb = tar_path.stat().st_size / 1e6
+        logger.info(
+            "Uploading incremental cache shard %03d (%.1f MB, %d clips) -> %s/%s",
+            shard_idx,
+            size_mb,
+            len(clip_paths),
+            repo_id,
+            shard_rel,
+        )
+        for attempt in range(1, 5):
+            try:
+                msg = f"cache({cache_key}): shard {shard_idx:03d} ({len(clip_paths)} clips)"
+                api.upload_file(
+                    path_or_fileobj=str(tar_path),
+                    path_in_repo=shard_rel,
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    commit_message=msg,
+                )
+            except (HfHubHTTPError, OSError) as exc:
+                delay = 5.0 * attempt
+                logger.warning(
+                    "Shard %03d upload attempt %d/4 failed (%s); retrying in %.0fs",
+                    shard_idx,
+                    attempt,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+            else:
+                return True
+    return False
+
+
+def upload_cache_metadata_to_hf(
+    *,
+    repo_id: str,
+    cache_key: str,
+    data_dir: Path,
+    cache_dir: Path,
+    num_clips: int,
+    num_shards: int,
+    private: bool = False,
+    token: str | None = None,
+) -> bool:
+    """Upload final cache metadata & atomic ``READY.json`` marker."""
+    resolved_token = token or os.environ.get("HF_TOKEN")
+    api = HfApi(token=resolved_token)
+    try:
+        api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True)
+    except (HfHubHTTPError, OSError) as exc:
+        logger.warning("Failed ensuring HF dataset repo %s: %s", repo_id, exc)
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="vp2_cache_meta_") as tmp:
+        meta_stage = Path(tmp) / "meta"
+        meta_stage.mkdir(parents=True, exist_ok=True)
+        for src_f, dst_name in [
+            (data_dir / "manifest.json", "manifest.json"),
+            (cache_dir / "cache_meta.json", "cache_meta.json"),
+            (cache_dir / "speaker_banks.pt", "speaker_banks.pt"),
+            (cache_dir / "speaker_profiles.pt", "speaker_profiles.pt"),
+            (cache_dir / "mel_channel_std.pt", "mel_channel_std.pt"),
+        ]:
+            if src_f.exists():
+                shutil.copy2(src_f, meta_stage / dst_name)
+        (meta_stage / "READY.json").write_text(
+            json.dumps(
+                {"cache_key": cache_key, "num_clips": num_clips, "num_shards": num_shards},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        for attempt in range(1, 5):
+            try:
+                api.upload_folder(
+                    folder_path=str(meta_stage),
+                    path_in_repo=cache_key,
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    commit_message=f"cache({cache_key}): metadata & READY ({num_clips} clips)",
+                )
+            except (HfHubHTTPError, OSError) as exc:
+                delay = 5.0 * attempt
+                logger.warning(
+                    "Metadata upload attempt %d/4 failed (%s); retrying in %.0fs",
+                    attempt,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+            else:
+                logger.info(
+                    "Published feature cache '%s' to https://huggingface.co/datasets/%s",
+                    cache_key,
+                    repo_id,
+                )
+                return True
+    return False
+
+
 def push_feature_cache_to_hf(
     *,
     repo_id: str,

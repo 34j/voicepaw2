@@ -55,9 +55,7 @@ class MultiResolutionSTFTLoss(nn.Module):
         total = pred_wav.new_zeros((), dtype=torch.float32)
         x = pred_wav.float()
         y = gt_wav.float()
-        for n_fft, hop, win in zip(
-            self.fft_sizes, self.hop_sizes, self.win_lengths, strict=True
-        ):
+        for n_fft, hop, win in zip(self.fft_sizes, self.hop_sizes, self.win_lengths, strict=True):
             w = torch.hann_window(win, device=x.device, dtype=torch.float32)
             sx = torch.stft(
                 x, n_fft=n_fft, hop_length=hop, win_length=win, window=w, return_complex=True
@@ -67,7 +65,8 @@ class MultiResolutionSTFTLoss(nn.Module):
             )
             mx = torch.sqrt(sx.real.pow(2) + sx.imag.pow(2) + 1e-7)
             my = torch.sqrt(sy.real.pow(2) + sy.imag.pow(2) + 1e-7)
-            sc = torch.norm(my - mx, p="fro") / torch.norm(my, p="fro").clamp_min(1e-5)
+            sc = torch.linalg.matrix_norm(my - mx) / torch.linalg.matrix_norm(my).clamp_min(1e-5)
+            sc = sc.mean()
             mag_l1 = F.l1_loss(torch.log(mx.clamp_min(1e-5)), torch.log(my.clamp_min(1e-5)))
             total = total + sc + mag_l1
         return total / float(len(self.fft_sizes))
@@ -111,7 +110,7 @@ def finetune_bigvgan_vocoder(cfg: VocoderFinetuneConfig) -> Path:
         content_dim=content_dim,
         bottleneck_type=cfg_d.get("bottleneck_type", "tanh"),
         flow_param=cfg_d.get("flow_param", "x1"),
-        residual_mode=bool(cfg_d.get("residual_mode", False)),
+        residual_mode=bool(cfg_d.get("residual_mode")),
     )
     vc_model.load_state_dict(load_file(str(ckpt), device="cpu"), strict=True)
     vc_model.eval().to(device)
@@ -131,9 +130,7 @@ def finetune_bigvgan_vocoder(cfg: VocoderFinetuneConfig) -> Path:
     )
     # Focus vocoder mastering on studio female clips (fallback to all if none)
     valid_idxs = [
-        i
-        for i, it in enumerate(ds.items)
-        if it["is_female"] and (ds.root / it["path"]).exists()
+        i for i, it in enumerate(ds.items) if it["is_female"] and (ds.root / it["path"]).exists()
     ]
     if not valid_idxs:
         valid_idxs = [i for i, it in enumerate(ds.items) if (ds.root / it["path"]).exists()]
@@ -144,7 +141,7 @@ def finetune_bigvgan_vocoder(cfg: VocoderFinetuneConfig) -> Path:
     voc_wrapper = BigVGANv2Vocoder(use_pretrained=cfg.use_pretrained_vocoder)
     gen = voc_wrapper.load(device, trainable=True)
     if gen is None:
-        msg = "Vocoder fine-tuning requires pretrained BigVGAN-v2 weights (`use_pretrained_vocoder=True`)."
+        msg = "Vocoder fine-tuning requires pretrained BigVGAN-v2 (`use_pretrained_vocoder=True`)."
         raise RuntimeError(msg)
 
     ema_gen = copy.deepcopy(gen).eval()
@@ -181,22 +178,28 @@ def finetune_bigvgan_vocoder(cfg: VocoderFinetuneConfig) -> Path:
                     )[0]
                 with torch.no_grad():
                     mel_in = vc_model.sample_mel(
-                        content=ds._crop_or_pad(c_norm, start, cfg.segment_frames)
+                        content=ds
+                        ._crop_or_pad(c_norm, start, cfg.segment_frames)
                         .unsqueeze(0)
                         .to(device),
-                        target_f0=ds._crop_or_pad(payload["f0"].float(), start, cfg.segment_frames)
+                        target_f0=ds
+                        ._crop_or_pad(payload["f0"].float(), start, cfg.segment_frames)
                         .unsqueeze(0)
                         .to(device),
-                        uv=ds._crop_or_pad(payload["uv"].float(), start, cfg.segment_frames)
+                        uv=ds
+                        ._crop_or_pad(payload["uv"].float(), start, cfg.segment_frames)
                         .unsqueeze(0)
                         .to(device),
-                        rms=ds._crop_or_pad(payload["rms"].float(), start, cfg.segment_frames)
+                        rms=ds
+                        ._crop_or_pad(payload["rms"].float(), start, cfg.segment_frames)
                         .unsqueeze(0)
                         .to(device),
-                        hnr=ds._crop_or_pad(payload["hnr"].float(), start, cfg.segment_frames)
+                        hnr=ds
+                        ._crop_or_pad(payload["hnr"].float(), start, cfg.segment_frames)
                         .unsqueeze(0)
                         .to(device),
-                        flux=ds._crop_or_pad(payload["flux"].float(), start, cfg.segment_frames)
+                        flux=ds
+                        ._crop_or_pad(payload["flux"].float(), start, cfg.segment_frames)
                         .unsqueeze(0)
                         .to(device),
                         speaker_id=torch.tensor([spk_id], dtype=torch.long, device=device),
