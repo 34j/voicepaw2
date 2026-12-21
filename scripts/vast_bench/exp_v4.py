@@ -1993,7 +1993,17 @@ def stage_reverse_parallel_one2one(
 # 9. Stage 3: Full Evaluation + Blind Web UI WITH TARGET REFERENCE VOICE!
 # ---------------------------------------------------------------------------
 
-def build_v4_blind_gallery(out_dir: Path, records: list[dict[str, Any]], tgt_ref_wavs: dict[str, str]) -> Path:
+def build_v4_blind_gallery(
+    out_dir: Path,
+    records: list[dict[str, Any]],
+    tgt_ref_wavs: dict[str, str],
+    *,
+    tab_meta: list[tuple[str, str]] | None = None,
+    title: str = "voicepaw2 exp_v4 — Massive 95-Speaker Genshin + Reverse-Parallel 1-to-1 Blind Test",
+    subtitle: str = "100% Japanese Genshin studio corpus (~95 major characters, deepest males in base, fixed -11.5 padding, VIB-DeMasc + Harmonic Sharpness + Reverse-Parallel 1-to-1). Every card includes BOTH <b>SOURCE</b> and real <b>TARGET VOICE</b> reference audio!",
+    store_key: str = "voicepaw2_exp_v4_ratings",
+    html_name: str = "exp_v4_blind.html",
+) -> Path:
     """Build 4-tab blind Web UI featuring BOTH SOURCE and TARGET VOICE reference players!"""
     gal_dir = out_dir / "gallery"
     aud_dir = gal_dir / "audio"
@@ -2023,12 +2033,14 @@ def build_v4_blind_gallery(out_dir: Path, records: list[dict[str, Any]], tgt_ref
             src_url_by_key[pk] = f"audio/{dst.name}"
 
     rng = random.Random(20261221)
-    tab_meta = [
-        ("rev_one2one", "Tab 1: Reverse-Parallel 1-to-1 vs Zero-Shot (Nahida & Furina)"),
-        ("multi_target", "Tab 2: Multi-Target Zero-Shot (Nahida, Furina, Klee, Navia)"),
-        ("pitch_64fem", "Tab 3: Pitch & Prosody (Linear vs Fujisaki vs LongCtx-64fem)"),
-        ("tier0", "Tab 4: Tier 0 Sanity Gate (4 Target Females)"),
-    ]
+    if tab_meta is None:
+        tab_meta = [
+            ("rev_one2one", "Tab 1: Reverse-Parallel 1-to-1 vs Zero-Shot (Nahida & Furina)"),
+            ("multi_target", "Tab 2: Multi-Target Zero-Shot (Nahida, Furina, Klee, Navia)"),
+            ("pitch_64fem", "Tab 3: Pitch & Prosody (Linear vs Fujisaki vs LongCtx-64fem)"),
+            ("tier0", "Tab 4: Tier 0 Sanity Gate (4 Target Females)"),
+        ]
+    first_tab_key = tab_meta[0][0]
     tabs_data: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in tab_meta}
 
     for tab_key, _ in tab_meta:
@@ -2081,7 +2093,7 @@ def build_v4_blind_gallery(out_dir: Path, records: list[dict[str, Any]], tgt_ref
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>voicepaw2 exp_v4 — Massive 95-Speaker Genshin + Reverse-Parallel 1-to-1 Blind Test</title>
+<title>{title}</title>
 <style>
   body {{ font-family: system-ui, sans-serif; max-width: 1120px; margin: 22px auto; padding: 0 16px; background: #0f1117; color: #e6edf3; }}
   h1 {{ margin-bottom: 4px; }}
@@ -2113,8 +2125,8 @@ def build_v4_blind_gallery(out_dir: Path, records: list[dict[str, Any]], tgt_ref
 </style>
 </head>
 <body>
-<h1>voicepaw2 exp_v4 — Massive 95-Speaker Genshin + Reverse-Parallel 1-to-1 Blind Test</h1>
-<div class="sub">100% Japanese Genshin studio corpus (~95 major characters, deepest males in base, fixed -11.5 padding, VIB-DeMasc + Harmonic Sharpness + Reverse-Parallel 1-to-1). Every card includes BOTH <b>SOURCE</b> and real <b>TARGET VOICE</b> reference audio!</div>
+<h1>{title}</h1>
+<div class="sub">{subtitle}</div>
 <div class="tabs">
 {tab_btns}
 </div>
@@ -2128,9 +2140,9 @@ def build_v4_blind_gallery(out_dir: Path, records: list[dict[str, Any]], tgt_ref
 <div id="summary"></div>
 <script>
 const TABS = {json.dumps(tabs_data, ensure_ascii=False)};
-const STORE = 'voicepaw2_exp_v4_ratings';
+const STORE = '{store_key}';
 let ratings = JSON.parse(localStorage.getItem(STORE) || '{{}}');
-let currentTab = 'rev_one2one';
+let currentTab = '{first_tab_key}';
 let isRevealed = false;
 function allOpts() {{ const out = []; Object.values(TABS).forEach(gs => gs.forEach(g => g.options.forEach(o => out.push(o)))); return out; }}
 function switchTab(t) {{
@@ -2191,7 +2203,7 @@ render();
 </script>
 </body>
 </html>"""
-    html_p = gal_dir / "exp_v4_blind.html"
+    html_p = gal_dir / html_name
     html_p.write_text(html_doc, encoding="utf-8")
     return html_p
 
