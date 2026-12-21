@@ -59,11 +59,11 @@ for i in range(n):
     print(f"GPU {i} OK: {torch.cuda.get_device_name(i)} | VRAM={torch.cuda.get_device_properties(i).total_memory/1e9:.1f}GB | 10x4k={((time.perf_counter()-t0)*1000):.1f}ms")
 '
 
-echo "=== [3/4] Arming Independent OS Dead-Man Switch (${DEADMAN_SECONDS:-10800}s) ==="
+echo "=== [3/4] Arming Independent OS Dead-Man Switch (${DEADMAN_SECONDS:-18000}s) ==="
 cat >/workspace/deadman_destroy.sh <<'EOF'
 #!/usr/bin/env bash
 set +e
-sleep "${DEADMAN_SECONDS:-10800}"
+sleep "${DEADMAN_SECONDS:-18000}"
 echo "[DEADMAN] Hard cap reached at $(date -u +%FT%TZ)! Uploading ALL checkpoints & logs BEFORE destroying..."
 export HF_HOME=/workspace/hf_cache
 export PATH="/workspace/.venv/bin:$HOME/.local/bin:$PATH"
@@ -140,58 +140,74 @@ wait_all() {
   return $fail
 }
 
-echo "=== STAGE 0a: Download ALL ~95 Major Japanese Genshin Characters (501-plus) ===" | tee -a "$LOG/master.log"
-$PY -u -m scripts.vast_bench.exp_v4 --stage prep_data --data-dir /workspace/data/exp_v4_genshin --out-dir "$OUT" --max-clips-default 750 2>&1 | tee "$LOG/prep_data.log"
+echo "=== STAGE -1: Restore Any Existing Checkpoints & Feature Cache from HF (<=15m Recomputable Limit) ===" | tee -a "$LOG/master.log"
+$PY -c '
+from pathlib import Path
+from scripts.vast_bench.common import hf_pull_state
+hf_pull_state(Path("/workspace/exp_v4_out"), prefix="exp_v4")
+' 2>&1 | tee "$LOG/pull_state.log" || true
 
-echo "=== STAGE 0b: ${NGPUS}-GPU Parallel Batched Feature Extraction ===" | tee -a "$LOG/master.log"
-PIDS=()
-for ((r=0; r<NGPUS; r++)); do
-  CUDA_VISIBLE_DEVICES=$r $PY -u -m scripts.vast_bench.exp_v4 --stage extract_shard --out-dir "$OUT" --shard-rank "$r" --num-shards "$NGPUS" > "$LOG/extract_shard_${r}.log" 2>&1 &
-  PIDS+=($!)
-done
-wait_all "${PIDS[@]}"
+if [ ! -f "$OUT/meta.pt" ]; then
+  if $PY -u -m scripts.vast_bench.exp_v4 --stage pull_cache --out-dir "$OUT" 2>&1 | tee "$LOG/pull_cache.log"; then
+    echo "=== STAGE 0 SKIPPED: Restored full 97-speaker Kotoba-v2 cache from HF! ===" | tee -a "$LOG/master.log"
+  else
+    echo "=== STAGE 0a: Download ALL ~95 Major Japanese Genshin Characters (501-plus) ===" | tee -a "$LOG/master.log"
+    $PY -u -m scripts.vast_bench.exp_v4 --stage prep_data --data-dir /workspace/data/exp_v4_genshin --out-dir "$OUT" --max-clips-default 750 2>&1 | tee "$LOG/prep_data.log"
 
-echo "=== STAGE 0c: Merge Metadata ===" | tee -a "$LOG/master.log"
-$PY -u -m scripts.vast_bench.exp_v4 --stage merge_meta --out-dir "$OUT" --num-shards "$NGPUS" 2>&1 | tee "$LOG/merge_meta.log"
+    echo "=== STAGE 0b: ${NGPUS}-GPU Parallel Batched Feature Extraction ===" | tee -a "$LOG/master.log"
+    PIDS=()
+    for ((r=0; r<NGPUS; r++)); do
+      CUDA_VISIBLE_DEVICES=$r $PY -u -m scripts.vast_bench.exp_v4 --stage extract_shard --out-dir "$OUT" --shard-rank "$r" --num-shards "$NGPUS" > "$LOG/extract_shard_${r}.log" 2>&1 &
+      PIDS+=($!)
+    done
+    wait_all "${PIDS[@]}"
 
-echo "=== STAGE 1: ${NGPUS}-GPU DDP MassiveBase-95spk-168M (22,000 steps, global bsz=$((32*NGPUS))) ===" | tee -a "$LOG/master.log"
+    echo "=== STAGE 0c: Merge Metadata ===" | tee -a "$LOG/master.log"
+    $PY -u -m scripts.vast_bench.exp_v4 --stage merge_meta --out-dir "$OUT" --num-shards "$NGPUS" 2>&1 | tee "$LOG/merge_meta.log"
+  fi
+else
+  echo "=== STAGE 0 SKIPPED: Local meta.pt & clips already present! ===" | tee -a "$LOG/master.log"
+fi
+
+SAVE_MIN="${SAVE_EVERY_MINUTES:-15}"
+echo "=== STAGE 1: ${NGPUS}-GPU DDP MassiveBase-95spk-168M (22,000 steps, global bsz=$((32*NGPUS)), rolling HF ckpt every ${SAVE_MIN}m) ===" | tee -a "$LOG/master.log"
 if [ "$NGPUS" -gt 1 ]; then
   /workspace/.venv/bin/torchrun --standalone --nproc_per_node="$NGPUS" \
-    -m scripts.vast_bench.exp_v4 --stage train_base --out-dir "$OUT" --base-steps 22000 --batch-size 32 2>&1 | tee "$LOG/train_base.log"
+    -m scripts.vast_bench.exp_v4 --stage train_base --out-dir "$OUT" --base-steps 22000 --batch-size 32 --save-every-minutes "$SAVE_MIN" 2>&1 | tee -a "$LOG/train_base.log"
 else
-  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_base --out-dir "$OUT" --base-steps 22000 --batch-size 32 2>&1 | tee "$LOG/train_base.log"
+  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_base --out-dir "$OUT" --base-steps 22000 --batch-size 32 --save-every-minutes "$SAVE_MIN" 2>&1 | tee -a "$LOG/train_base.log"
 fi
 
 echo "=== STAGE 2a: Parallel Specialists (Nahida on GPU 0, Furina on GPU 1) ===" | tee -a "$LOG/master.log"
 if [ "$NGPUS" -gt 1 ]; then
   PIDS=()
-  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_specialist --out-dir "$OUT" --target Nahida --spec-steps 5000 --batch-size 24 > "$LOG/spec_nahida.log" 2>&1 &
+  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_specialist --out-dir "$OUT" --target Nahida --spec-steps 5000 --batch-size 24 --save-every-minutes "$SAVE_MIN" > "$LOG/spec_nahida.log" 2>&1 &
   PIDS+=($!)
-  CUDA_VISIBLE_DEVICES=1 $PY -u -m scripts.vast_bench.exp_v4 --stage train_specialist --out-dir "$OUT" --target Furina --spec-steps 5000 --batch-size 24 > "$LOG/spec_furina.log" 2>&1 &
+  CUDA_VISIBLE_DEVICES=1 $PY -u -m scripts.vast_bench.exp_v4 --stage train_specialist --out-dir "$OUT" --target Furina --spec-steps 5000 --batch-size 24 --save-every-minutes "$SAVE_MIN" > "$LOG/spec_furina.log" 2>&1 &
   PIDS+=($!)
   wait_all "${PIDS[@]}"
 else
-  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_specialist --out-dir "$OUT" --target Nahida --spec-steps 5000 --batch-size 24 2>&1 | tee "$LOG/spec_nahida.log"
-  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_specialist --out-dir "$OUT" --target Furina --spec-steps 5000 --batch-size 24 2>&1 | tee "$LOG/spec_furina.log"
+  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_specialist --out-dir "$OUT" --target Nahida --spec-steps 5000 --batch-size 24 --save-every-minutes "$SAVE_MIN" 2>&1 | tee -a "$LOG/spec_nahida.log"
+  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_specialist --out-dir "$OUT" --target Furina --spec-steps 5000 --batch-size 24 --save-every-minutes "$SAVE_MIN" 2>&1 | tee -a "$LOG/spec_furina.log"
 fi
 
 echo "=== STAGE 2b+2c: Parallel LongCtx-F0-64fem + Reverse-Parallel 1-to-1 (Neuvillette & Childe) ===" | tee -a "$LOG/master.log"
 if [ "$NGPUS" -gt 1 ]; then
   PIDS=()
   # GPU 0: Neuvillette Reverse-Parallel 1-to-1 -> Nahida & Furina
-  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_revbt --out-dir "$OUT" --src-male Neuvillette --rev-steps 1500 --fwd-steps 3500 --n-synth-pairs 500 > "$LOG/revbt_neuvillette.log" 2>&1 &
+  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_revbt --out-dir "$OUT" --src-male Neuvillette --rev-steps 1500 --fwd-steps 3500 --n-synth-pairs 500 --save-every-minutes "$SAVE_MIN" > "$LOG/revbt_neuvillette.log" 2>&1 &
   PIDS+=($!)
   # GPU 1: LongCtx-F0-64fem -> then Childe Reverse-Parallel 1-to-1 -> Nahida & Furina
   (
-    CUDA_VISIBLE_DEVICES=1 $PY -u -m scripts.vast_bench.exp_v4 --stage train_f0 --out-dir "$OUT" --f0-steps 10000 > "$LOG/train_f0.log" 2>&1
-    CUDA_VISIBLE_DEVICES=1 $PY -u -m scripts.vast_bench.exp_v4 --stage train_revbt --out-dir "$OUT" --src-male Childe --rev-steps 1500 --fwd-steps 3500 --n-synth-pairs 500 > "$LOG/revbt_childe.log" 2>&1
+    CUDA_VISIBLE_DEVICES=1 $PY -u -m scripts.vast_bench.exp_v4 --stage train_f0 --out-dir "$OUT" --f0-steps 10000 --save-every-minutes "$SAVE_MIN" > "$LOG/train_f0.log" 2>&1
+    CUDA_VISIBLE_DEVICES=1 $PY -u -m scripts.vast_bench.exp_v4 --stage train_revbt --out-dir "$OUT" --src-male Childe --rev-steps 1500 --fwd-steps 3500 --n-synth-pairs 500 --save-every-minutes "$SAVE_MIN" > "$LOG/revbt_childe.log" 2>&1
   ) &
   PIDS+=($!)
   wait_all "${PIDS[@]}"
 else
-  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_f0 --out-dir "$OUT" --f0-steps 10000 2>&1 | tee "$LOG/train_f0.log"
-  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_revbt --out-dir "$OUT" --src-male Neuvillette --rev-steps 1500 --fwd-steps 3500 --n-synth-pairs 500 2>&1 | tee "$LOG/revbt_neuvillette.log"
-  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_revbt --out-dir "$OUT" --src-male Childe --rev-steps 1500 --fwd-steps 3500 --n-synth-pairs 500 2>&1 | tee "$LOG/revbt_childe.log"
+  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_f0 --out-dir "$OUT" --f0-steps 10000 --save-every-minutes "$SAVE_MIN" 2>&1 | tee -a "$LOG/train_f0.log"
+  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_revbt --out-dir "$OUT" --src-male Neuvillette --rev-steps 1500 --fwd-steps 3500 --n-synth-pairs 500 --save-every-minutes "$SAVE_MIN" 2>&1 | tee -a "$LOG/revbt_neuvillette.log"
+  CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v4 --stage train_revbt --out-dir "$OUT" --src-male Childe --rev-steps 1500 --fwd-steps 3500 --n-synth-pairs 500 --save-every-minutes "$SAVE_MIN" 2>&1 | tee -a "$LOG/revbt_childe.log"
 fi
 
 echo "=== STAGE 3: Full 4-Tab Synthesis, 4-Judge Scoring & Blind Web UI (with Target Reference Audio!) ===" | tee -a "$LOG/master.log"

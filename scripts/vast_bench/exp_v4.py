@@ -30,8 +30,10 @@ import math
 import os
 import random
 import shutil
+import tarfile
+import threading
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +113,148 @@ SEEN_DEEP_EVAL_MALE = "Dainsleif"
 
 KOTOBA_REPO = "kotoba-tech/kotoba-whisper-v2.0"
 MEL_SILENCE_VAL = -11.5
+HF_CACHE_DATASET_REPO = "437aewuh/voicepaw2-cache"
+HF_CACHE_SUBDIR = "genshin_ja_501plus_97spk__kotoba_whisper_v2_last__torchfcpe__bigvgan24k"
+DEFAULT_SAVE_EVERY_MINUTES = 15.0  # Strict <=15 min rolling HF checkpoint (under 20 min recomputable limit!)
+
+
+# ---------------------------------------------------------------------------
+# 0. Fault-Tolerant Rolling Checkpoint Helpers (<=15 min Recomputable Limit)
+# ---------------------------------------------------------------------------
+
+def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
+    """Crash-safe atomic write: write to .tmp then os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def _opt_state_to_bf16(opt_sd: dict[str, Any]) -> dict[str, Any]:
+    """Compress AdamW float32 moments to bf16 (keeps full fp32 exponent range, 2x smaller)."""
+    out_state = {}
+    for k, v in opt_sd.get("state", {}).items():
+        nv = {}
+        for sk, sv in v.items():
+            if isinstance(sv, Tensor) and sv.is_floating_point() and sv.ndim > 0:
+                nv[sk] = sv.detach().cpu().to(torch.bfloat16)
+            elif isinstance(sv, Tensor):
+                nv[sk] = sv.detach().cpu()
+            else:
+                nv[sk] = sv
+        out_state[k] = nv
+    return {"state": out_state, "param_groups": copy.deepcopy(opt_sd.get("param_groups", []))}
+
+
+def _opt_state_to_fp32(opt_sd: dict[str, Any]) -> dict[str, Any]:
+    """Restore bf16-compressed optimizer moments back to float32 before load_state_dict."""
+    out_state = {}
+    for k, v in opt_sd.get("state", {}).items():
+        nv = {}
+        for sk, sv in v.items():
+            if isinstance(sv, Tensor) and sv.dtype == torch.bfloat16:
+                nv[sk] = sv.float()
+            else:
+                nv[sk] = sv
+        out_state[k] = nv
+    return {"state": out_state, "param_groups": opt_sd.get("param_groups", [])}
+
+
+class AsyncHFPusher:
+    """Single-slot non-blocking HF checkpoint uploader (prevents stalling DDP GPUs)."""
+
+    def __init__(self, hf_repo: str | None, dry_run: bool = False) -> None:
+        self.hf_repo = hf_repo
+        self.dry_run = dry_run
+        self._thread: threading.Thread | None = None
+
+    def wait(self) -> None:
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+
+    def save_and_push_async(self, path: Path, payload: dict[str, Any], hf_rel_path: str) -> None:
+        """Atomically write checkpoint on main thread (~2s), then upload to HF in background."""
+        self.wait()
+        _atomic_torch_save(payload, path)
+        mb = path.stat().st_size / 1e6
+        logger.info("Saved rolling resume checkpoint %s (%.1f MB)", path.name, mb)
+        if self.dry_run or not self.hf_repo:
+            return
+        repo = self.hf_repo
+
+        def _worker() -> None:
+            try:
+                hf_push_file(path, hf_rel_path, repo_id=repo)
+                logger.info("Uploaded rolling checkpoint -> hf://%s/%s (%.1f MB)", repo, hf_rel_path, mb)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Background HF upload failed for %s: %s", hf_rel_path, exc)
+
+        self._thread = threading.Thread(target=_worker, name=f"hf-push-{path.stem}", daemon=True)
+        self._thread.start()
+
+
+def stage_pull_cache(
+    out_dir: Path,
+    *,
+    cache_repo: str = HF_CACHE_DATASET_REPO,
+    cache_subdir: str = HF_CACHE_SUBDIR,
+    dry_run: bool = False,
+) -> bool:
+    """Pull pre-extracted 97-speaker Kotoba-v2 feature cache from HF in ~2-4 min (crash recovery!)."""
+    meta_p = out_dir / "meta.pt"
+    clips_dir = out_dir / "clips"
+    if meta_p.exists() and clips_dir.exists() and any(clips_dir.iterdir()):
+        logger.info("[pull_cache] Local feature cache already present at %s.", out_dir)
+        return True
+    if dry_run:
+        return False
+
+    from huggingface_hub import snapshot_download
+
+    tok = hf_token()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    dl_dir = out_dir / "_cache_dl"
+    logger.info("[pull_cache] Pulling feature cache from hf://datasets/%s/%s ...", cache_repo, cache_subdir)
+    t0 = time.perf_counter()
+    retry_hf(
+        snapshot_download,
+        repo_id=cache_repo,
+        repo_type="dataset",
+        allow_patterns=[f"{cache_subdir}/*"],
+        local_dir=str(dl_dir),
+        token=tok,
+        max_workers=16,
+    )
+    src_root = dl_dir / cache_subdir
+    if not (src_root / "meta.pt").exists():
+        logger.warning("[pull_cache] meta.pt not found in cache snapshot; falling back to fresh prep.")
+        return False
+
+    for fn in ("meta.pt", "prep_jobs.json", "manifest.json", "READY.json"):
+        sp = src_root / fn
+        if sp.exists():
+            shutil.copy2(sp, out_dir / fn)
+
+    shards = sorted(src_root.glob("clips_shard_*.tar"))
+    logger.info("[pull_cache] Extracting %d tar shards in parallel -> %s ...", len(shards), clips_dir)
+
+    def _untar(tp: Path) -> int:
+        n = 0
+        with tarfile.open(tp, "r") as tf:
+            tf.extractall(path=clips_dir)
+            n = len(tf.getmembers())
+        tp.unlink(missing_ok=True)
+        return n
+
+    total_files = 0
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(shards)))) as ex:
+        for cnt in ex.map(_untar, shards):
+            total_files += cnt
+    shutil.rmtree(dl_dir, ignore_errors=True)
+    logger.info("[pull_cache] Restored %d clip tensors in %.1fs!", total_files, time.perf_counter() - t0)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1035,11 +1179,12 @@ def stage_train_vc(
     use_grl: bool = True,
     batch_size_per_gpu: int = 32,
     lr: float = 3.0e-4,
+    save_every_minutes: float = DEFAULT_SAVE_EVERY_MINUTES,
     hf_repo: str | None = DEFAULT_HF_REPO,
     hf_prefix: str = "exp_v4",
     dry_run: bool = False,
 ) -> Path:
-    """Train VIBSharpVFlowVC (supports both single-GPU and torchrun 2-GPU DDP!)."""
+    """Train VIBSharpVFlowVC (supports 2-GPU DDP + <=15-min rolling HF auto-resume!)."""
     use_ddp = "RANK" in os.environ and "WORLD_SIZE" in os.environ and int(os.environ["WORLD_SIZE"]) > 1
     if use_ddp:
         dist.init_process_group("nccl")
@@ -1051,7 +1196,9 @@ def stage_train_vc(
         rank = 0
         device = torch.device("cuda" if (torch.cuda.is_available() and not dry_run) else "cpu")
 
-    ckpt_path = out_dir / "checkpoints" / f"{run_name}.pt"
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = ckpt_dir / f"{run_name}.pt"
     if ckpt_path.exists():
         if rank == 0:
             logger.info("Reusing existing %s", ckpt_path)
@@ -1071,7 +1218,40 @@ def stage_train_vc(
     bn = 32 if dry_run else 192
 
     net = VIBSharpVFlowVC(len(speakers), content_dim=c_dim, bottleneck=bn, dim=dim, num_layers=layers, num_heads=heads).to(device)
-    if init_ckpt_path is not None and init_ckpt_path.exists():
+    grl_disc = VIBGRLDiscriminators(c_dim, bn, len(speakers)).to(device) if use_grl else None
+
+    eff_steps = 20 if dry_run else steps
+    eff_bsz = 4 if dry_run else batch_size_per_gpu
+    eff_seg = 64 if dry_run else 192
+
+    resume_path = ckpt_dir / f"{run_name}_resume.pt"
+    step_ckpts = sorted(ckpt_dir.glob(f"{run_name}_step*.pt"), key=lambda p: p.stat().st_mtime)
+    start_step = 0
+    resume_ck: dict[str, Any] | None = None
+    warm_resume_warmup_steps = 0
+
+    if resume_path.exists():
+        resume_ck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        sd = resume_ck.get("state_dict") or resume_ck["ema_state_dict"]
+        net.load_state_dict({k: v.float() for k, v in sd.items()}, strict=True)
+        if grl_disc is not None and resume_ck.get("grl_state_dict") is not None:
+            grl_disc.load_state_dict({k: v.float() for k, v in resume_ck["grl_state_dict"].items()}, strict=True)
+        start_step = int(resume_ck.get("step", 0))
+        if rank == 0:
+            logger.info("[%s] TRUE-RESUMING from %s at step %d/%d!", run_name, resume_path.name, start_step, eff_steps)
+    elif step_ckpts:
+        latest_step_p = step_ckpts[-1]
+        ck = torch.load(latest_step_p, map_location="cpu", weights_only=False)
+        sd = ck.get("ema_state_dict") or ck["state_dict"]
+        net.load_state_dict({k: v.float() for k, v in sd.items()}, strict=True)
+        start_step = int(ck.get("step", 0))
+        warm_resume_warmup_steps = 0 if dry_run else 250
+        if rank == 0:
+            logger.info(
+                "[%s] WARM-RESUMING from %s at step %d/%d (with %d-step Adam moment warmup)!",
+                run_name, latest_step_p.name, start_step, eff_steps, warm_resume_warmup_steps,
+            )
+    elif init_ckpt_path is not None and init_ckpt_path.exists():
         ck = torch.load(init_ckpt_path, map_location="cpu", weights_only=False)
         sd = ck.get("ema_state_dict") or ck["state_dict"]
         net.load_state_dict({k: v.float() for k, v in sd.items()}, strict=True)
@@ -1079,19 +1259,30 @@ def stage_train_vc(
             logger.info("[%s] Initialized from %s", run_name, init_ckpt_path.name)
 
     ema_net = copy.deepcopy(net).eval() if rank == 0 else None
-    grl_disc = VIBGRLDiscriminators(c_dim, bn, len(speakers)).to(device) if use_grl else None
+    if rank == 0 and ema_net is not None and resume_ck is not None and resume_ck.get("ema_state_dict") is not None:
+        ema_net.load_state_dict({k: v.float() for k, v in resume_ck["ema_state_dict"].items()}, strict=True)
 
     ddp_net: nn.Module = DDP(net, device_ids=[device.index], find_unused_parameters=False) if use_ddp else net
     ddp_grl: nn.Module | None = (DDP(grl_disc, device_ids=[device.index]) if (use_ddp and grl_disc is not None) else grl_disc)
 
     params = list(ddp_net.parameters()) + (list(ddp_grl.parameters()) if ddp_grl is not None else [])
     opt = torch.optim.AdamW(params, lr=lr, betas=(0.9, 0.98), weight_decay=1e-2, fused=(device.type == "cuda"))
-
-    eff_steps = 20 if dry_run else steps
-    eff_bsz = 4 if dry_run else batch_size_per_gpu
-    eff_seg = 64 if dry_run else 192
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, eff_steps), eta_min=lr * 0.08)
 
+    if resume_ck is not None:
+        if resume_ck.get("opt_state_dict") is not None:
+            opt.load_state_dict(_opt_state_to_fp32(resume_ck["opt_state_dict"]))
+        if resume_ck.get("sched_state_dict") is not None:
+            sched.load_state_dict(resume_ck["sched_state_dict"])
+        elif start_step > 0:
+            for _ in range(start_step):
+                sched.step()
+        del resume_ck
+    elif start_step > 0:
+        for _ in range(start_step):
+            sched.step()
+
+    rem_steps = max(0, eff_steps - start_step)
     ds = ShardedGenshinDataset(
         out_dir / "clips",
         meta["jobs"],
@@ -1100,7 +1291,7 @@ def stage_train_vc(
         target_only=target_only,
         aug_prob=0.65 if target_only else 0.55,
         fem_sample_prob=0.68,
-        length=(eff_steps + 50) * eff_bsz,
+        length=(rem_steps + 50) * eff_bsz,
     )
     loader = DataLoader(
         ds,
@@ -1114,17 +1305,19 @@ def stage_train_vc(
     if rank == 0:
         n_p = sum(p.numel() for p in net.parameters())
         logger.info(
-            "[%s] Training %.1fM params for %d steps (bsz=%d/gpu, ddp=%s, clips=%d, target_only=%s)...",
-            run_name, n_p / 1e6, eff_steps, eff_bsz, use_ddp, len(ds.train_jobs), target_only,
+            "[%s] Training %.1fM params steps %d->%d (bsz=%d/gpu, ddp=%s, clips=%d, target_only=%s, save_every=%.1fm)...",
+            run_name, n_p / 1e6, start_step + 1, eff_steps, eff_bsz, use_ddp, len(ds.train_jobs), target_only, save_every_minutes,
         )
 
     use_bf16 = device.type == "cuda"
     ema_decay = 0.996 if target_only else 0.9985
-    mid_step = eff_steps // 2 if (eff_steps >= 15_000 and not dry_run) else -1
+    save_every_sec = max(60.0, float(save_every_minutes) * 60.0)
+    pusher = AsyncHFPusher(hf_repo=hf_repo, dry_run=dry_run) if rank == 0 else None
     t0 = time.perf_counter()
+    last_save_t = time.monotonic()
     it_loader = iter(loader)
 
-    for step in range(1, eff_steps + 1):
+    for step in range(start_step + 1, eff_steps + 1):
         b_cpu = next(it_loader)
         batch = {
             "mel_norm": (b_cpu["mel"].to(device, non_blocking=True) - mel_mean) / mel_std,
@@ -1139,6 +1332,13 @@ def stage_train_vc(
             "speaker_id": b_cpu["speaker_id"].to(device, non_blocking=True),
             "is_female": b_cpu["is_female"].to(device, non_blocking=True),
         }
+
+        if warm_resume_warmup_steps > 0 and (step - start_step) <= warm_resume_warmup_steps:
+            # Smoothly ramp LR from 0.15x -> 1.0x of the exact cosine LR while fresh Adam moments warm up
+            base_cos_lrs = sched.get_last_lr()
+            mult = 0.15 + 0.85 * ((step - start_step) / float(warm_resume_warmup_steps))
+            for pg, blr in zip(opt.param_groups, base_cos_lrs, strict=True):
+                pg["lr"] = blr * mult
 
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -1161,34 +1361,44 @@ def stage_train_vc(
         if rank == 0 and ema_net is not None:
             _update_ema(ema_net, net, decay=ema_decay if step > 500 else 0.98)
 
-        if rank == 0 and (step == 1 or step % (10 if dry_run else 1000) == 0 or step == eff_steps):
+        steps_done_this_run = step - start_step
+        if rank == 0 and (steps_done_this_run == 1 or step % (10 if dry_run else 1000) == 0 or step == eff_steps):
             el = time.perf_counter() - t0
             logger.info(
                 "[%s] step %d/%d | fm=%.4f sharp=%.4f inv=%.4f grl=%.4f | %.1f it/s",
                 run_name, step, eff_steps,
                 float(loss_fm.detach()), float(loss_sharp.detach()),
                 float(loss_inv.detach()), float(loss_grl.detach()),
-                step / max(el, 1e-3),
+                steps_done_this_run / max(el, 1e-3),
             )
 
-        if rank == 0 and step == mid_step and ema_net is not None:
-            mid_p = out_dir / "checkpoints" / f"{run_name}_step{step}.pt"
-            save_and_push_ckpt(
-                mid_p,
-                {
-                    "run_name": run_name, "step": step, "c_dim": c_dim, "bottleneck": bn,
-                    "dim": dim, "num_layers": layers, "num_heads": heads,
-                    "num_speakers": len(speakers), "spk_name_to_id": meta["spk_name_to_id"],
-                    "mel_mean": meta["mel_mean"], "mel_std": meta["mel_std"],
-                    "f0_stats_by_spk": meta["f0_stats_by_spk"],
-                    "ema_state_dict": _state_to_bf16(ema_net.state_dict()),
-                },
-                hf_repo=hf_repo,
-                hf_rel_path=f"{hf_prefix}/checkpoints/{mid_p.name}",
-                dry_run=dry_run,
-            )
+        # Strict <=15-min wall-clock rolling resumable checkpoint -> HF (and mid-step in dry_run to test path!)
+        should_roll = (
+            rank == 0
+            and ema_net is not None
+            and pusher is not None
+            and step < eff_steps
+            and ((dry_run and step == eff_steps // 2) or (not dry_run and (time.monotonic() - last_save_t) >= save_every_sec))
+        )
+        if should_roll:
+            last_save_t = time.monotonic()
+            payload = {
+                "run_name": run_name, "step": step, "c_dim": c_dim, "bottleneck": bn,
+                "dim": dim, "num_layers": layers, "num_heads": heads,
+                "num_speakers": len(speakers), "spk_name_to_id": meta["spk_name_to_id"],
+                "mel_mean": meta["mel_mean"], "mel_std": meta["mel_std"],
+                "f0_stats_by_spk": meta["f0_stats_by_spk"],
+                "state_dict": _state_to_bf16(net.state_dict()),
+                "ema_state_dict": _state_to_bf16(ema_net.state_dict()),
+                "grl_state_dict": _state_to_bf16(grl_disc.state_dict()) if grl_disc is not None else None,
+                "opt_state_dict": _opt_state_to_bf16(opt.state_dict()),
+                "sched_state_dict": sched.state_dict(),
+            }
+            pusher.save_and_push_async(resume_path, payload, f"{hf_prefix}/checkpoints/{resume_path.name}")
 
     if rank == 0 and ema_net is not None:
+        if pusher is not None:
+            pusher.wait()
         save_and_push_ckpt(
             ckpt_path,
             {
@@ -1220,12 +1430,15 @@ def stage_train_f0_64fem(
     out_dir: Path,
     *,
     steps: int = 10_000,
+    save_every_minutes: float = DEFAULT_SAVE_EVERY_MINUTES,
     hf_repo: str | None = DEFAULT_HF_REPO,
     hf_prefix: str = "exp_v4",
     dry_run: bool = False,
 ) -> Path:
     """Train stronger (max_delta=0.60) 7.7s LongCtx F0 refiner across ALL 64 Japanese female speakers."""
-    ckpt_path = out_dir / "checkpoints" / "longctx_f0_64fem.pt"
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = ckpt_dir / "longctx_f0_64fem.pt"
     if ckpt_path.exists():
         logger.info("Reusing existing %s", ckpt_path)
         return ckpt_path
@@ -1252,11 +1465,26 @@ def stage_train_f0_64fem(
     eff_seg = 96 if dry_run else 720
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, eff_steps), eta_min=2e-5)
 
-    logger.info("[LongCtxF0-64fem] Training on %d clips across %d female speakers (max_delta=0.60)...", len(fem_jobs), len(fem_spks))
-    use_bf16 = device.type == "cuda"
-    t0 = time.perf_counter()
+    resume_path = ckpt_dir / "longctx_f0_64fem_resume.pt"
+    start_step = 0
+    if resume_path.exists():
+        rck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        refiner.load_state_dict({k: v.float() for k, v in rck["state_dict"].items()}, strict=True)
+        if rck.get("opt_state_dict") is not None:
+            opt.load_state_dict(_opt_state_to_fp32(rck["opt_state_dict"]))
+        if rck.get("sched_state_dict") is not None:
+            sched.load_state_dict(rck["sched_state_dict"])
+        start_step = int(rck.get("step", 0))
+        logger.info("[LongCtxF0-64fem] TRUE-RESUMING from %s at step %d/%d!", resume_path.name, start_step, eff_steps)
 
-    for step in range(1, eff_steps + 1):
+    logger.info("[LongCtxF0-64fem] Training steps %d->%d on %d clips across %d female speakers (max_delta=0.60)...", start_step + 1, eff_steps, len(fem_jobs), len(fem_spks))
+    use_bf16 = device.type == "cuda"
+    save_every_sec = max(60.0, float(save_every_minutes) * 60.0)
+    pusher = AsyncHFPusher(hf_repo=hf_repo, dry_run=dry_run)
+    t0 = time.perf_counter()
+    last_save_t = time.monotonic()
+
+    for step in range(start_step + 1, eff_steps + 1):
         f0_z_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
         uv_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
         rms_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
@@ -1321,9 +1549,24 @@ def stage_train_f0_64fem(
         torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.0)
         opt.step()
         sched.step()
-        if step == 1 or step % (10 if dry_run else 2000) == 0 or step == eff_steps:
+        if (step - start_step) == 1 or step % (10 if dry_run else 2000) == 0 or step == eff_steps:
             logger.info("[LongCtxF0-64fem] step %d/%d | val=%.4f slope=%.4f | %.1fs", step, eff_steps, float(lv.detach()), float(ls_loss.detach()), time.perf_counter() - t0)
 
+        if step < eff_steps and ((dry_run and step == eff_steps // 2) or (not dry_run and (time.monotonic() - last_save_t) >= save_every_sec)):
+            last_save_t = time.monotonic()
+            pusher.save_and_push_async(
+                resume_path,
+                {
+                    "step": step, "dim": dim, "num_layers": layers, "c_dim": c_dim,
+                    "num_speakers": len(meta["speakers"]), "max_delta": 0.60,
+                    "state_dict": _state_to_bf16(refiner.state_dict()),
+                    "opt_state_dict": _opt_state_to_bf16(opt.state_dict()),
+                    "sched_state_dict": sched.state_dict(),
+                },
+                f"{hf_prefix}/checkpoints/{resume_path.name}",
+            )
+
+    pusher.wait()
     save_and_push_ckpt(
         ckpt_path,
         {
@@ -1362,30 +1605,30 @@ def stage_reverse_parallel_one2one(
     rev_steps: int = 1500,
     fwd_steps: int = 3500,
     n_synth_pairs: int = 500,
+    save_every_minutes: float = DEFAULT_SAVE_EVERY_MINUTES,
     hf_repo: str | None = DEFAULT_HF_REPO,
     hf_prefix: str = "exp_v4",
     dry_run: bool = False,
 ) -> dict[str, tuple[Path, Path]]:
     """Reverse-Parallel Back-Translation One-to-One (Breaks the Forward Teacher Ceiling!).
 
-    Step A: Adapt `MassiveBase` (1500 steps, ~2 min) on unlabelled `one2one_adapt` clips of `src_male`
-            to create a high-fidelity reverse converter `Any -> src_male`.
-    Step B: Convert 500 REAL studio clips of each target female (`Nahida`, `Furina`) INTO `src_male`'s
-            exact voice (`synth_Male`), and re-encode `synth_Male` with batched `Kotoba-Whisper-v2`!
-            Now we have 500 EXACT 1:1 parallel pairs: `(Enc(synth_Male) -> 100% REAL 5.0/5 Target Mel)`!
-    Step C: Fit CORAL OT map aligning `Real src_male` -> `synth_Male` (closing any residual gap!).
-    Step D: Fine-tune FULL 177M `VIBSharpVFlowVC` (`3500` steps) directly onto **100% REAL studio
-            target mels** (plus 30% clean target replay), immediately uploading each checkpoint to HF!
+    Fault-tolerant under <=15-min recomputable limit:
+      - Caches & uploads compact `revbt_pairs_<src_male>.pt` right after Step B (~12-15 min)
+      - Skips any target whose final `mp`/`cp` already exists
+      - Rolling <=15-min `<mp.stem>_resume.pt` checkpoint + async HF push inside Step D
     """
     device = torch.device("cuda" if (torch.cuda.is_available() and not dry_run) else "cpu")
     meta = torch.load(out_dir / "meta.pt", weights_only=False)
     clips_dir = out_dir / "clips"
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
     mel_mean = meta["mel_mean"].to(device)
     mel_std = meta["mel_std"].to(device)
     f0_stats = meta["f0_stats_by_spk"]
     spk_name_to_id = meta["spk_name_to_id"]
     src_sid = int(spk_name_to_id[src_male])
     c_dim = int(meta["c_dim"])
+    job_by_idx = {int(j["clip_idx"]): j for j in meta["jobs"]}
 
     adapt_jobs = [j for j in meta["jobs"] if j["split"] == "one2one_adapt" and j["speaker"] == src_male]
     assert adapt_jobs, f"No one2one_adapt clips for {src_male}!"
@@ -1394,8 +1637,8 @@ def stage_reverse_parallel_one2one(
     results: dict[str, tuple[Path, Path]] = {}
     all_done = True
     for tgt in targets:
-        mp = out_dir / "checkpoints" / f"revbt_{src_male.lower()}_to_{tgt.lower()}.pt"
-        cp = out_dir / "checkpoints" / f"coral_{src_male.lower()}_to_{tgt.lower()}.pt"
+        mp = ckpt_dir / f"revbt_{src_male.lower()}_to_{tgt.lower()}.pt"
+        cp = ckpt_dir / f"coral_{src_male.lower()}_to_{tgt.lower()}.pt"
         results[tgt] = (mp, cp)
         if not (mp.exists() and cp.exists()):
             all_done = False
@@ -1403,148 +1646,179 @@ def stage_reverse_parallel_one2one(
         logger.info("[RevBT %s] Reusing all existing Reverse-Parallel checkpoints.", src_male)
         return results
 
-    # --- STEP A: Adapt MassiveBase -> Reverse VC (Any -> src_male) on unlabelled adapt clips ---
-    rev_net, base_ck = _load_vib_vc(base_ckpt, device)
-    rev_net.train()
-    opt_rev = torch.optim.AdamW(rev_net.parameters(), lr=1.0e-4, weight_decay=1e-2, fused=(device.type == "cuda"))
-    eff_rev_steps = 15 if dry_run else rev_steps
     eff_bsz = 4 if dry_run else 16
     eff_seg = 64 if dry_run else 192
     use_bf16 = device.type == "cuda"
-
-    logger.info("[RevBT %s] Step A: Adapting Reverse VC (Any -> %s) on %d unlabelled clips for %d steps...", src_male, src_male, len(adapt_jobs), eff_rev_steps)
-    t0 = time.perf_counter()
+    save_every_sec = max(60.0, float(save_every_minutes) * 60.0)
     # Preload adapt clips into RAM (~200 clips = ~160 MB, instant sampling!)
     adapt_data = [torch.load(clips_dir / f"{j['clip_idx']:06d}.pt", weights_only=False) for j in adapt_jobs]
 
-    for step in range(1, eff_rev_steps + 1):
-        mel_b = torch.full((eff_bsz, BIGVGAN_N_MELS, eff_seg), MEL_SILENCE_VAL, dtype=torch.float32)
-        ref_b = torch.full((eff_bsz, BIGVGAN_N_MELS, eff_seg), MEL_SILENCE_VAL, dtype=torch.float32)
-        f0_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
-        uv_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
-        rms_b = torch.full((eff_bsz, 1, eff_seg), -2.0, dtype=torch.float32)
-        c_b = torch.zeros((eff_bsz, c_dim, eff_seg), dtype=torch.float32)
-        vw_b = torch.full((eff_bsz, 1, eff_seg), 0.25, dtype=torch.float32)
-
-        for bi in range(eff_bsz):
-            d = random.choice(adapt_data)
-            mel = d["mel"].float()
-            t_tot = mel.shape[-1]
-            c_n = norm_kotoba(d["c"], t_tot)
-            if t_tot >= eff_seg:
-                st = random.randint(0, t_tot - eff_seg)
-                sl = slice(st, st + eff_seg)
-                mel_b[bi].copy_(mel[:, sl])
-                f0_b[bi].copy_(d["f0"][:, sl].float())
-                uv_b[bi].copy_(d["uv"][:, sl].float())
-                rms_b[bi].copy_(d["rms"][:, sl].float())
-                c_b[bi].copy_(c_n[:, sl])
-                vw_b[bi].fill_(1.0)
-            else:
-                mel_b[bi, :, :t_tot].copy_(mel)
-                f0_b[bi, :, :t_tot].copy_(d["f0"].float())
-                uv_b[bi, :, :t_tot].copy_(d["uv"].float())
-                rms_b[bi, :, :t_tot].copy_(d["rms"].float())
-                c_b[bi, :, :t_tot].copy_(c_n)
-                vw_b[bi, :, :t_tot].fill_(1.0)
-            rm = random.choice(adapt_data)["mel"].float()
-            rt = rm.shape[-1]
-            if rt >= eff_seg:
-                rst = random.randint(0, rt - eff_seg)
-                ref_b[bi].copy_(rm[:, rst : rst + eff_seg])
-            else:
-                ref_b[bi, :, :rt].copy_(rm)
-
-        batch = {
-            "mel_norm": (mel_b.to(device) - mel_mean) / mel_std,
-            "ref_mel_norm": (ref_b.to(device) - mel_mean) / mel_std,
-            "f0": f0_b.to(device), "uv": uv_b.to(device), "rms": rms_b.to(device),
-            "valid_weight": vw_b.to(device),
-            "speaker_id": torch.full((eff_bsz,), src_sid, device=device, dtype=torch.long),
-        }
-        opt_rev.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            cc, _ = rev_net.purify_content(c_b.to(device))
-            lfm, lsh = rev_net.training_losses(batch, cc, sharp_weight=0.10)
-            loss = lfm + 0.10 * lsh
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(rev_net.parameters(), 1.0)
-        opt_rev.step()
-        if step == 1 or step % (10 if dry_run else 500) == 0 or step == eff_rev_steps:
-            logger.info("[RevBT %s] Reverse VC step %d/%d | fm=%.4f | %.1fs", src_male, step, eff_rev_steps, float(lfm.detach()), time.perf_counter() - t0)
-
-    rev_net.eval()
-    del opt_rev
-    free_gpu()
-
-    # Pick reference male mel (~3s) for reverse synthesis
-    ref_m = min(adapt_data[:30], key=lambda d: abs(d["mel"].shape[-1] - 280))["mel"].float().to(device)
-    ref_m_n = ((ref_m[:, : min(ref_m.shape[-1], 280)] - mel_mean) / mel_std).unsqueeze(0)
-    src_st = f0_stats[src_male]
-    spk_m_t = torch.tensor([src_sid], device=device, dtype=torch.long)
-
-    # --- STEP B: Convert 500 REAL studio clips of each target female -> synth_Male! ---
-    vocoder = None if dry_run else BigVGANv2Vocoder(use_pretrained=True).to(device).eval()
-    kotoba = BatchedKotobaExtractor(device=device, dry_run=dry_run)
-
+    pairs_cache_path = ckpt_dir / f"revbt_pairs_{src_male.lower()}.pt"
+    base_ck = torch.load(base_ckpt, map_location="cpu", weights_only=False)
     synth_pairs_by_tgt: dict[str, list[dict[str, Any]]] = {}
-    for tgt in targets:
-        tgt_jobs = [j for j in meta["jobs"] if j["split"] == "train" and j["speaker"] == tgt]
-        rng_l = random.Random(42 + hash(tgt) % 999)
-        rng_l.shuffle(tgt_jobs)
-        picked = tgt_jobs[: (6 if dry_run else min(n_synth_pairs, len(tgt_jobs)))]
-        tgt_st = f0_stats[tgt]
 
-        logger.info("[RevBT %s -> %s] Step B: Converting %d REAL %s studio clips INTO %s's voice...", src_male, tgt, len(picked), tgt, src_male)
-        t_b = time.perf_counter()
-        synth_wavs: list[np.ndarray] = []
-        raw_records: list[dict[str, Any]] = []
+    if pairs_cache_path.exists():
+        logger.info("[RevBT %s] Reusing cached reverse-parallel pairs from %s (skipping Steps A & B!)", src_male, pairs_cache_path.name)
+        pc = torch.load(pairs_cache_path, map_location="cpu", weights_only=False)
+        for tgt in targets:
+            plist = []
+            for clip_idx, c_sm in pc["pairs_by_tgt"][tgt]:
+                j = job_by_idx[int(clip_idx)]
+                d = torch.load(clips_dir / f"{int(clip_idx):06d}.pt", weights_only=False)
+                plist.append({"c_synth_male": c_sm, "real_data": d, "job": j})
+            synth_pairs_by_tgt[tgt] = plist
+    else:
+        # --- STEP A: Adapt MassiveBase -> Reverse VC (Any -> src_male) on unlabelled adapt clips ---
+        rev_net, base_ck = _load_vib_vc(base_ckpt, device)
+        rev_net.train()
+        opt_rev = torch.optim.AdamW(rev_net.parameters(), lr=1.0e-4, weight_decay=1e-2, fused=(device.type == "cuda"))
+        eff_rev_steps = 15 if dry_run else rev_steps
 
-        for idx_p, j in enumerate(picked):
-            d = torch.load(clips_dir / f"{j['clip_idx']:06d}.pt", weights_only=False)
-            nf = d["mel"].shape[-1]
-            c_in = norm_kotoba(d["c"], nf).unsqueeze(0).to(device)
-            # Map target female F0 linearly down to src_male's exact register!
-            f0_down = fujisaki_breath_pitch_convert(d["f0"][0].float().numpy(), d["uv"][0].float().numpy(), tgt_st, src_st, strength=0.0)
-            f0_t = torch.from_numpy(f0_down).view(1, 1, nf).to(device)
-            uv_t = d["uv"].float().unsqueeze(0).to(device)
-            rms_t = d["rms"].float().unsqueeze(0).to(device)
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                cc, _ = rev_net.purify_content(c_in)
-                mel_m_n = rev_net.sample_mel_norm(
-                    c_clean=cc, f0=f0_t, uv=uv_t, rms=rms_t,
-                    speaker_id=spk_m_t, ref_mel_norm=ref_m_n,
-                    steps=4 if dry_run else 10, cfg_scale=1.5, seed=500 + idx_p,
-                )
-                mel_m = mel_m_n.float() * mel_std + mel_mean
-                if dry_run or vocoder is None:
-                    dur_s = nf * BIGVGAN_HOP / SR
-                    wav_m = (0.25 * np.sin(2 * np.pi * 120.0 * np.linspace(0, dur_s, int(dur_s * SR), dtype=np.float32))).astype(np.float32)
+        logger.info("[RevBT %s] Step A: Adapting Reverse VC (Any -> %s) on %d unlabelled clips for %d steps...", src_male, src_male, len(adapt_jobs), eff_rev_steps)
+        t0 = time.perf_counter()
+
+        for step in range(1, eff_rev_steps + 1):
+            mel_b = torch.full((eff_bsz, BIGVGAN_N_MELS, eff_seg), MEL_SILENCE_VAL, dtype=torch.float32)
+            ref_b = torch.full((eff_bsz, BIGVGAN_N_MELS, eff_seg), MEL_SILENCE_VAL, dtype=torch.float32)
+            f0_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
+            uv_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
+            rms_b = torch.full((eff_bsz, 1, eff_seg), -2.0, dtype=torch.float32)
+            c_b = torch.zeros((eff_bsz, c_dim, eff_seg), dtype=torch.float32)
+            vw_b = torch.full((eff_bsz, 1, eff_seg), 0.25, dtype=torch.float32)
+
+            for bi in range(eff_bsz):
+                d = random.choice(adapt_data)
+                mel = d["mel"].float()
+                t_tot = mel.shape[-1]
+                c_n = norm_kotoba(d["c"], t_tot)
+                if t_tot >= eff_seg:
+                    st = random.randint(0, t_tot - eff_seg)
+                    sl = slice(st, st + eff_seg)
+                    mel_b[bi].copy_(mel[:, sl])
+                    f0_b[bi].copy_(d["f0"][:, sl].float())
+                    uv_b[bi].copy_(d["uv"][:, sl].float())
+                    rms_b[bi].copy_(d["rms"][:, sl].float())
+                    c_b[bi].copy_(c_n[:, sl])
+                    vw_b[bi].fill_(1.0)
                 else:
-                    wav_m = vocoder(mel_m).squeeze().detach().cpu().numpy().astype(np.float32)
-            synth_wavs.append(wav_m)
-            raw_records.append({"job": j, "real_data": d})
+                    mel_b[bi, :, :t_tot].copy_(mel)
+                    f0_b[bi, :, :t_tot].copy_(d["f0"].float())
+                    uv_b[bi, :, :t_tot].copy_(d["uv"].float())
+                    rms_b[bi, :, :t_tot].copy_(d["rms"].float())
+                    c_b[bi, :, :t_tot].copy_(c_n)
+                    vw_b[bi, :, :t_tot].fill_(1.0)
+                rm = random.choice(adapt_data)["mel"].float()
+                rt = rm.shape[-1]
+                if rt >= eff_seg:
+                    rst = random.randint(0, rt - eff_seg)
+                    ref_b[bi].copy_(rm[:, rst : rst + eff_seg])
+                else:
+                    ref_b[bi, :, :rt].copy_(rm)
 
-        # Re-encode ALL synth_Male WAVs with batched Kotoba-Whisper-v2!
-        c_synth_list = kotoba.extract_batch(synth_wavs, batch_size=32)
-        pairs_list = []
-        for rec, c_sm in zip(raw_records, c_synth_list, strict=True):
-            pairs_list.append({
-                "c_synth_male": c_sm,           # Input: EXACT voice of src_male speaking target's line!
-                "real_data": rec["real_data"],  # Target: 100% REAL 5.0/5 studio target mel + f0 + c_real!
-                "job": rec["job"],
-            })
-        synth_pairs_by_tgt[tgt] = pairs_list
-        logger.info("[RevBT %s -> %s] Synthesized & re-encoded %d exact parallel pairs in %.1fs!", src_male, tgt, len(pairs_list), time.perf_counter() - t_b)
+            batch = {
+                "mel_norm": (mel_b.to(device) - mel_mean) / mel_std,
+                "ref_mel_norm": (ref_b.to(device) - mel_mean) / mel_std,
+                "f0": f0_b.to(device), "uv": uv_b.to(device), "rms": rms_b.to(device),
+                "valid_weight": vw_b.to(device),
+                "speaker_id": torch.full((eff_bsz,), src_sid, device=device, dtype=torch.long),
+            }
+            opt_rev.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                cc, _ = rev_net.purify_content(c_b.to(device))
+                lfm, lsh = rev_net.training_losses(batch, cc, sharp_weight=0.10)
+                loss = lfm + 0.10 * lsh
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(rev_net.parameters(), 1.0)
+            opt_rev.step()
+            if step == 1 or step % (10 if dry_run else 500) == 0 or step == eff_rev_steps:
+                logger.info("[RevBT %s] Reverse VC step %d/%d | fm=%.4f | %.1fs", src_male, step, eff_rev_steps, float(lfm.detach()), time.perf_counter() - t0)
 
-    del rev_net, vocoder, kotoba
-    free_gpu()
+        rev_net.eval()
+        del opt_rev
+        free_gpu()
+
+        # Pick reference male mel (~3s) for reverse synthesis
+        ref_m = min(adapt_data[:30], key=lambda d: abs(d["mel"].shape[-1] - 280))["mel"].float().to(device)
+        ref_m_n = ((ref_m[:, : min(ref_m.shape[-1], 280)] - mel_mean) / mel_std).unsqueeze(0)
+        src_st = f0_stats[src_male]
+        spk_m_t = torch.tensor([src_sid], device=device, dtype=torch.long)
+
+        # --- STEP B: Convert 500 REAL studio clips of each target female -> synth_Male! ---
+        vocoder = None if dry_run else BigVGANv2Vocoder(use_pretrained=True).to(device).eval()
+        kotoba = BatchedKotobaExtractor(device=device, dry_run=dry_run)
+
+        compact_pairs_by_tgt: dict[str, list[tuple[int, Tensor]]] = {}
+        for tgt in targets:
+            tgt_jobs = [j for j in meta["jobs"] if j["split"] == "train" and j["speaker"] == tgt]
+            rng_l = random.Random(42 + hash(tgt) % 999)
+            rng_l.shuffle(tgt_jobs)
+            picked = tgt_jobs[: (6 if dry_run else min(n_synth_pairs, len(tgt_jobs)))]
+            tgt_st = f0_stats[tgt]
+
+            logger.info("[RevBT %s -> %s] Step B: Converting %d REAL %s studio clips INTO %s's voice...", src_male, tgt, len(picked), tgt, src_male)
+            t_b = time.perf_counter()
+            synth_wavs: list[np.ndarray] = []
+            raw_records: list[dict[str, Any]] = []
+
+            for idx_p, j in enumerate(picked):
+                d = torch.load(clips_dir / f"{j['clip_idx']:06d}.pt", weights_only=False)
+                nf = d["mel"].shape[-1]
+                c_in = norm_kotoba(d["c"], nf).unsqueeze(0).to(device)
+                f0_down = fujisaki_breath_pitch_convert(d["f0"][0].float().numpy(), d["uv"][0].float().numpy(), tgt_st, src_st, strength=0.0)
+                f0_t = torch.from_numpy(f0_down).view(1, 1, nf).to(device)
+                uv_t = d["uv"].float().unsqueeze(0).to(device)
+                rms_t = d["rms"].float().unsqueeze(0).to(device)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    cc, _ = rev_net.purify_content(c_in)
+                    mel_m_n = rev_net.sample_mel_norm(
+                        c_clean=cc, f0=f0_t, uv=uv_t, rms=rms_t,
+                        speaker_id=spk_m_t, ref_mel_norm=ref_m_n,
+                        steps=4 if dry_run else 10, cfg_scale=1.5, seed=500 + idx_p,
+                    )
+                    mel_m = mel_m_n.float() * mel_std + mel_mean
+                    if dry_run or vocoder is None:
+                        dur_s = nf * BIGVGAN_HOP / SR
+                        wav_m = (0.25 * np.sin(2 * np.pi * 120.0 * np.linspace(0, dur_s, int(dur_s * SR), dtype=np.float32))).astype(np.float32)
+                    else:
+                        wav_m = vocoder(mel_m).squeeze().detach().cpu().numpy().astype(np.float32)
+                synth_wavs.append(wav_m)
+                raw_records.append({"job": j, "real_data": d})
+
+            c_synth_list = kotoba.extract_batch(synth_wavs, batch_size=32)
+            pairs_list = []
+            compact_list: list[tuple[int, Tensor]] = []
+            for rec, c_sm in zip(raw_records, c_synth_list, strict=True):
+                c_sm_bf16 = c_sm.detach().cpu().to(torch.bfloat16)
+                pairs_list.append({
+                    "c_synth_male": c_sm_bf16,
+                    "real_data": rec["real_data"],
+                    "job": rec["job"],
+                })
+                compact_list.append((int(rec["job"]["clip_idx"]), c_sm_bf16))
+            synth_pairs_by_tgt[tgt] = pairs_list
+            compact_pairs_by_tgt[tgt] = compact_list
+            logger.info("[RevBT %s -> %s] Synthesized & re-encoded %d exact parallel pairs in %.1fs!", src_male, tgt, len(pairs_list), time.perf_counter() - t_b)
+
+        # Immediately persist & upload compact Step B pairs (<15-min recomputable limit!)
+        save_and_push_ckpt(
+            pairs_cache_path,
+            {"src_male": src_male, "targets": list(targets), "pairs_by_tgt": compact_pairs_by_tgt},
+            hf_repo=hf_repo,
+            hf_rel_path=f"{hf_prefix}/checkpoints/{pairs_cache_path.name}",
+            dry_run=dry_run,
+        )
+        del rev_net, vocoder, kotoba
+        free_gpu()
 
     # --- STEP C & D: Fine-tune FULL 177M Forward Specialist per Target onto 100% REAL Target Mels! ---
     for tgt in targets:
         mp, cp = results[tgt]
+        if mp.exists() and cp.exists():
+            logger.info("[RevBT %s -> %s] Reusing existing %s & %s", src_male, tgt, mp.name, cp.name)
+            continue
+
         tgt_sid = int(spk_name_to_id[tgt])
-        spec_init = out_dir / "checkpoints" / f"{tgt.lower()}_specialist_168m.pt"
+        spec_init = ckpt_dir / f"{tgt.lower()}_specialist_168m.pt"
         init_p = spec_init if spec_init.exists() else base_ckpt
 
         fwd_net, _ = _load_vib_vc(init_p, device)
@@ -1552,27 +1826,44 @@ def stage_reverse_parallel_one2one(
         pairs = synth_pairs_by_tgt[tgt]
 
         # Step C: Fit CORAL aligning Real src_male -> synth_Male in raw Kotoba space (closes any tiny synth/real gap!)
-        with torch.no_grad():
-            real_m_feats = [norm_kotoba(d["c"], d["mel"].shape[-1]) for d in adapt_data[:80]]
-            synth_m_feats = [norm_kotoba(p["c_synth_male"], p["real_data"]["mel"].shape[-1]) for p in pairs[:80]]
-        coral_real2synth = fit_coral_transport(real_m_feats, synth_m_feats, reg=0.08)
-        save_and_push_ckpt(
-            cp,
-            {"src_male": src_male, "target_speaker": tgt, "coral_real2synth": coral_real2synth},
-            hf_repo=hf_repo,
-            hf_rel_path=f"{hf_prefix}/checkpoints/{cp.name}",
-            dry_run=dry_run,
-        )
+        if not cp.exists():
+            with torch.no_grad():
+                real_m_feats = [norm_kotoba(d["c"], d["mel"].shape[-1]) for d in adapt_data[:80]]
+                synth_m_feats = [norm_kotoba(p["c_synth_male"], p["real_data"]["mel"].shape[-1]) for p in pairs[:80]]
+            coral_real2synth = fit_coral_transport(real_m_feats, synth_m_feats, reg=0.08)
+            save_and_push_ckpt(
+                cp,
+                {"src_male": src_male, "target_speaker": tgt, "coral_real2synth": coral_real2synth},
+                hf_repo=hf_repo,
+                hf_rel_path=f"{hf_prefix}/checkpoints/{cp.name}",
+                dry_run=dry_run,
+            )
 
-        # Step D: Full 177M fine-tune on 70% Reverse-Parallel (synth_Male -> REAL Target Mel) + 30% Real Target Replay!
+        # Step D: Full 177M fine-tune on 72% Reverse-Parallel (synth_Male -> REAL Target Mel) + 28% Real Target Replay!
         fwd_net.train()
         opt_f = torch.optim.AdamW(fwd_net.parameters(), lr=6.0e-5, betas=(0.9, 0.98), weight_decay=1e-2, fused=(device.type == "cuda"))
         eff_fwd_steps = 20 if dry_run else fwd_steps
         sched_f = torch.optim.lr_scheduler.CosineAnnealingLR(opt_f, T_max=max(1, eff_fwd_steps), eta_min=8e-6)
-        logger.info("[RevBT %s -> %s] Step D: Fine-tuning FULL 177M model onto 100%% REAL %s mels (%d steps)...", src_male, tgt, tgt, eff_fwd_steps)
-        t_d = time.perf_counter()
 
-        for step in range(1, eff_fwd_steps + 1):
+        fwd_resume_p = ckpt_dir / f"{mp.stem}_resume.pt"
+        start_step = 0
+        if fwd_resume_p.exists():
+            rck = torch.load(fwd_resume_p, map_location="cpu", weights_only=False)
+            fwd_net.load_state_dict({k: v.float() for k, v in rck["state_dict"].items()}, strict=True)
+            ema_fwd.load_state_dict({k: v.float() for k, v in rck["ema_state_dict"].items()}, strict=True)
+            if rck.get("opt_state_dict") is not None:
+                opt_f.load_state_dict(_opt_state_to_fp32(rck["opt_state_dict"]))
+            if rck.get("sched_state_dict") is not None:
+                sched_f.load_state_dict(rck["sched_state_dict"])
+            start_step = int(rck.get("step", 0))
+            logger.info("[RevBT %s -> %s] TRUE-RESUMING from %s at step %d/%d!", src_male, tgt, fwd_resume_p.name, start_step, eff_fwd_steps)
+
+        logger.info("[RevBT %s -> %s] Step D: Fine-tuning FULL 177M model onto 100%% REAL %s mels (steps %d->%d)...", src_male, tgt, tgt, start_step + 1, eff_fwd_steps)
+        pusher = AsyncHFPusher(hf_repo=hf_repo, dry_run=dry_run)
+        t_d = time.perf_counter()
+        last_save_t = time.monotonic()
+
+        for step in range(start_step + 1, eff_fwd_steps + 1):
             mel_b = torch.full((eff_bsz, BIGVGAN_N_MELS, eff_seg), MEL_SILENCE_VAL, dtype=torch.float32)
             ref_b = torch.full((eff_bsz, BIGVGAN_N_MELS, eff_seg), MEL_SILENCE_VAL, dtype=torch.float32)
             f0_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
@@ -1644,13 +1935,33 @@ def stage_reverse_parallel_one2one(
             sched_f.step()
             _update_ema(ema_fwd, fwd_net, decay=0.995 if step > 200 else 0.98)
 
-            if step == 1 or step % (10 if dry_run else 1000) == 0 or step == eff_fwd_steps:
+            if (step - start_step) == 1 or step % (10 if dry_run else 1000) == 0 or step == eff_fwd_steps:
                 logger.info(
                     "[RevBT %s -> %s] step %d/%d | fm=%.4f sharp=%.4f inv=%.4f | %.1fs",
                     src_male, tgt, step, eff_fwd_steps,
                     float(lfm.detach()), float(lsh.detach()), float(linv.detach()), time.perf_counter() - t_d,
                 )
 
+            if step < eff_fwd_steps and ((dry_run and step == eff_fwd_steps // 2) or (not dry_run and (time.monotonic() - last_save_t) >= save_every_sec)):
+                last_save_t = time.monotonic()
+                pusher.save_and_push_async(
+                    fwd_resume_p,
+                    {
+                        "run_name": mp.stem, "src_male": src_male, "target_speaker": tgt,
+                        "step": step, "c_dim": c_dim, "bottleneck": base_ck["bottleneck"],
+                        "dim": base_ck["dim"], "num_layers": base_ck["num_layers"], "num_heads": base_ck["num_heads"],
+                        "num_speakers": base_ck["num_speakers"], "spk_name_to_id": spk_name_to_id,
+                        "mel_mean": meta["mel_mean"], "mel_std": meta["mel_std"],
+                        "f0_stats_by_spk": f0_stats,
+                        "state_dict": _state_to_bf16(fwd_net.state_dict()),
+                        "ema_state_dict": _state_to_bf16(ema_fwd.state_dict()),
+                        "opt_state_dict": _opt_state_to_bf16(opt_f.state_dict()),
+                        "sched_state_dict": sched_f.state_dict(),
+                    },
+                    f"{hf_prefix}/checkpoints/{fwd_resume_p.name}",
+                )
+
+        pusher.wait()
         save_and_push_ckpt(
             mp,
             {
@@ -2210,7 +2521,7 @@ def stage_evaluate_all(
 def main() -> None:
     ap = argparse.ArgumentParser(description="voicepaw2 exp_v4 massive Genshin-only single-node suite")
     ap.add_argument("--stage", type=str, default="all", choices=[
-        "all", "prep_data", "extract_shard", "merge_meta", "train_base",
+        "all", "pull_cache", "prep_data", "extract_shard", "merge_meta", "train_base",
         "train_specialist", "train_f0", "train_revbt", "eval",
     ])
     ap.add_argument("--data-dir", type=Path, default=Path("/workspace/data/exp_v4_genshin"))
@@ -2227,6 +2538,7 @@ def main() -> None:
     ap.add_argument("--fwd-steps", type=int, default=3_500)
     ap.add_argument("--n-synth-pairs", type=int, default=500)
     ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--save-every-minutes", type=float, default=DEFAULT_SAVE_EVERY_MINUTES)
     ap.add_argument("--hf-repo", type=str, default=DEFAULT_HF_REPO)
     ap.add_argument("--hf-prefix", type=str, default="exp_v4")
     ap.add_argument("--dry-run", action="store_true")
@@ -2238,6 +2550,11 @@ def main() -> None:
     if is_rank0 and args.stage in ("all", "prep_data", "train_base"):
         verify_hf_write_access(args.hf_repo, args.hf_prefix, args.out_dir, dry_run=args.dry_run)
 
+    if args.stage == "pull_cache":
+        ok = stage_pull_cache(args.out_dir, dry_run=args.dry_run)
+        if not ok:
+            raise SystemExit(1)
+        return
     if args.stage == "prep_data":
         stage_prep_data(args.data_dir, args.out_dir, max_clips_default=args.max_clips_default, dry_run=args.dry_run)
         return
@@ -2251,6 +2568,7 @@ def main() -> None:
         stage_train_vc(
             args.out_dir, run_name="massive_base_95spk", steps=args.base_steps,
             target_only=None, use_grl=True, batch_size_per_gpu=args.batch_size, lr=3.0e-4,
+            save_every_minutes=args.save_every_minutes,
             hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
         )
         return
@@ -2259,17 +2577,22 @@ def main() -> None:
             args.out_dir, run_name=f"{args.target.lower()}_specialist_168m", steps=args.spec_steps,
             target_only=args.target, init_ckpt_path=args.out_dir / "checkpoints" / "massive_base_95spk.pt",
             use_grl=False, batch_size_per_gpu=min(24, args.batch_size), lr=6.0e-5,
+            save_every_minutes=args.save_every_minutes,
             hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
         )
         return
     if args.stage == "train_f0":
-        stage_train_f0_64fem(args.out_dir, steps=args.f0_steps, hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run)
+        stage_train_f0_64fem(
+            args.out_dir, steps=args.f0_steps, save_every_minutes=args.save_every_minutes,
+            hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
+        )
         return
     if args.stage == "train_revbt":
         stage_reverse_parallel_one2one(
             args.out_dir, src_male=args.src_male, targets=SPECIALIST_TARGETS,
             base_ckpt=args.out_dir / "checkpoints" / "massive_base_95spk.pt",
             rev_steps=args.rev_steps, fwd_steps=args.fwd_steps, n_synth_pairs=args.n_synth_pairs,
+            save_every_minutes=args.save_every_minutes,
             hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
         )
         return
@@ -2281,12 +2604,14 @@ def main() -> None:
     t_all = time.perf_counter()
     if not args.dry_run and args.hf_repo:
         hf_pull_state(args.out_dir, repo_id=args.hf_repo, prefix=args.hf_prefix)
-    stage_prep_data(args.data_dir, args.out_dir, max_clips_default=args.max_clips_default, dry_run=args.dry_run)
-    stage_extract_shard(args.out_dir, shard_rank=0, num_shards=1, dry_run=args.dry_run)
-    stage_merge_meta(args.out_dir, num_shards=1)
+    if not stage_pull_cache(args.out_dir, dry_run=args.dry_run):
+        stage_prep_data(args.data_dir, args.out_dir, max_clips_default=args.max_clips_default, dry_run=args.dry_run)
+        stage_extract_shard(args.out_dir, shard_rank=0, num_shards=1, dry_run=args.dry_run)
+        stage_merge_meta(args.out_dir, num_shards=1)
     base_ck = stage_train_vc(
         args.out_dir, run_name="massive_base_95spk", steps=args.base_steps,
         target_only=None, use_grl=True, batch_size_per_gpu=args.batch_size, lr=3.0e-4,
+        save_every_minutes=args.save_every_minutes,
         hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
     )
     for tgt in SPECIALIST_TARGETS:
@@ -2294,14 +2619,19 @@ def main() -> None:
             args.out_dir, run_name=f"{tgt.lower()}_specialist_168m", steps=args.spec_steps,
             target_only=tgt, init_ckpt_path=base_ck, use_grl=False,
             batch_size_per_gpu=min(24, args.batch_size), lr=6.0e-5,
+            save_every_minutes=args.save_every_minutes,
             hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
         )
-    stage_train_f0_64fem(args.out_dir, steps=args.f0_steps, hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run)
+    stage_train_f0_64fem(
+        args.out_dir, steps=args.f0_steps, save_every_minutes=args.save_every_minutes,
+        hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
+    )
     for src_m in ONE_TO_ONE_MALES_V4:
         stage_reverse_parallel_one2one(
             args.out_dir, src_male=src_m, targets=SPECIALIST_TARGETS,
             base_ckpt=base_ck, rev_steps=args.rev_steps, fwd_steps=args.fwd_steps,
-            n_synth_pairs=args.n_synth_pairs, hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
+            n_synth_pairs=args.n_synth_pairs, save_every_minutes=args.save_every_minutes,
+            hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
         )
     summary_p = stage_evaluate_all(args.out_dir, hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run)
     logger.info("ALL EXP_V4 STAGES COMPLETED in %.1f min! Summary: %s", (time.perf_counter() - t_all) / 60.0, summary_p)
