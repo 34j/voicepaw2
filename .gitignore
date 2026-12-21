@@ -219,3 +219,14 @@ __marimo__/
 data/
 runs/
 colab_runs/
+
+# Benchmark audio, model weights, and HF caches (stored on Hugging Face)
+bench_results/.cache/
+bench_results/**/audio/
+bench_results/**/wavs/
+*.wav
+*.flac
+*.mp3
+*.pt
+*.safetensors
+
