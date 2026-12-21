@@ -178,25 +178,25 @@ wait_all "${PIDS[@]}"
 
 echo "=== STAGE 1: 4-GPU Parallel Novel Abstraction Training (FSQ-1000 | KMeans-256 | WordAccentFlowF0 | RevBT Pairs) ===" | tee -a "$LOG/master.log"
 PIDS=()
-CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v5 --stage train_fsq --out-dir "$OUT" --v4-ckpt-dir "$V4" --base-steps 6000 --batch-size 24 --save-every-minutes "$SAVE_MIN" > "$LOG/train_fsq.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v5 --stage train_fsq --out-dir "$OUT" --v4-ckpt-dir "$V4" --base-steps 4000 --batch-size 24 --save-every-minutes "$SAVE_MIN" > "$LOG/train_fsq.log" 2>&1 &
 PIDS+=($!)
-CUDA_VISIBLE_DEVICES=$((1 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_kmeans --out-dir "$OUT" --v4-ckpt-dir "$V4" --base-steps 6000 --batch-size 24 --save-every-minutes "$SAVE_MIN" > "$LOG/train_kmeans.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=$((1 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_kmeans --out-dir "$OUT" --v4-ckpt-dir "$V4" --base-steps 4000 --batch-size 24 --save-every-minutes "$SAVE_MIN" > "$LOG/train_kmeans.log" 2>&1 &
 PIDS+=($!)
-CUDA_VISIBLE_DEVICES=$((2 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_flow_f0 --out-dir "$OUT" --f0-steps 8000 --save-every-minutes "$SAVE_MIN" > "$LOG/train_flow_f0.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=$((2 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_flow_f0 --out-dir "$OUT" --f0-steps 6000 --save-every-minutes "$SAVE_MIN" > "$LOG/train_flow_f0.log" 2>&1 &
 PIDS+=($!)
-CUDA_VISIBLE_DEVICES=$((3 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage synth_user_pairs --out-dir "$OUT" --v4-ckpt-dir "$V4" --rev-steps 800 --n-synth-pairs 240 > "$LOG/synth_user_pairs.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=$((3 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage synth_user_pairs --out-dir "$OUT" --v4-ckpt-dir "$V4" --rev-steps 800 --n-synth-pairs 180 > "$LOG/synth_user_pairs.log" 2>&1 &
 PIDS+=($!)
 wait_all "${PIDS[@]}"
 
 echo "=== STAGE 2: 4-GPU Parallel Discrete 1-to-1 Specialization (34j_2023 & 34j_2026 x FSQ-1000 & KMeans-256) ===" | tee -a "$LOG/master.log"
 PIDS=()
-CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v5 --stage train_1to1 --out-dir "$OUT" --bottleneck fsq_25hz --user-spk 34j_2023 --fwd-steps 2000 > "$LOG/1to1_fsq_2023.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v5 --stage train_1to1 --out-dir "$OUT" --bottleneck fsq_25hz --user-spk 34j_2023 --fwd-steps 1500 > "$LOG/1to1_fsq_2023.log" 2>&1 &
 PIDS+=($!)
-CUDA_VISIBLE_DEVICES=$((1 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_1to1 --out-dir "$OUT" --bottleneck fsq_25hz --user-spk 34j_2026 --fwd-steps 2000 > "$LOG/1to1_fsq_2026.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=$((1 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_1to1 --out-dir "$OUT" --bottleneck fsq_25hz --user-spk 34j_2026 --fwd-steps 1500 > "$LOG/1to1_fsq_2026.log" 2>&1 &
 PIDS+=($!)
-CUDA_VISIBLE_DEVICES=$((2 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_1to1 --out-dir "$OUT" --bottleneck kmeans_256 --user-spk 34j_2023 --fwd-steps 2000 > "$LOG/1to1_km_2023.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=$((2 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_1to1 --out-dir "$OUT" --bottleneck kmeans_256 --user-spk 34j_2023 --fwd-steps 1500 > "$LOG/1to1_km_2023.log" 2>&1 &
 PIDS+=($!)
-CUDA_VISIBLE_DEVICES=$((3 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_1to1 --out-dir "$OUT" --bottleneck kmeans_256 --user-spk 34j_2026 --fwd-steps 2000 > "$LOG/1to1_km_2026.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=$((3 % NGPUS)) $PY -u -m scripts.vast_bench.exp_v5 --stage train_1to1 --out-dir "$OUT" --bottleneck kmeans_256 --user-spk 34j_2026 --fwd-steps 1500 > "$LOG/1to1_km_2026.log" 2>&1 &
 PIDS+=($!)
 wait_all "${PIDS[@]}"
 

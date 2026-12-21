@@ -228,7 +228,7 @@ def stage_pull_cache(
         snapshot_download,
         repo_id=cache_repo,
         repo_type="dataset",
-        allow_patterns=[f"{cache_subdir}/*"],
+        allow_patterns=[f"{cache_subdir}/**"],
         local_dir=str(dl_dir),
         token=tok,
         max_workers=16,
@@ -243,14 +243,19 @@ def stage_pull_cache(
         if sp.exists():
             shutil.copy2(sp, out_dir / fn)
 
-    shards = sorted(src_root.glob("clips_shard_*.tar"))
+    shards = sorted(src_root.rglob("*.tar"))
+    assert shards, f"No .tar shards found under {src_root}!"
     logger.info("[pull_cache] Extracting %d tar shards in parallel -> %s ...", len(shards), clips_dir)
 
     def _untar(tp: Path) -> int:
         n = 0
         with tarfile.open(tp, "r") as tf:
-            tf.extractall(path=clips_dir)
-            n = len(tf.getmembers())
+            members = tf.getmembers()
+            for m in members:
+                if m.isfile():
+                    m.name = Path(m.name).name
+                    tf.extract(m, path=clips_dir)
+                    n += 1
         tp.unlink(missing_ok=True)
         return n
 
@@ -259,6 +264,7 @@ def stage_pull_cache(
         for cnt in ex.map(_untar, shards):
             total_files += cnt
     shutil.rmtree(dl_dir, ignore_errors=True)
+    assert total_files > 1000, f"Expected >1000 clip tensors, extracted only {total_files}!"
     logger.info("[pull_cache] Restored %d clip tensors in %.1fs!", total_files, time.perf_counter() - t0)
     return True
 
