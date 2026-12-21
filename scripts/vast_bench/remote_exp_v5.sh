@@ -7,6 +7,9 @@ export HF_HOME=/workspace/hf_cache
 export TORCH_HOME=/workspace/torch_cache
 export TMPDIR=/workspace/tmp
 export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
 
 if [ -f /workspace/.bench_env ]; then
   set -a
@@ -94,6 +97,9 @@ export HF_HOME=/workspace/hf_cache
 export TORCH_HOME=/workspace/torch_cache
 export TMPDIR=/workspace/tmp
 export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
 export PATH="/workspace/.venv/bin:$HOME/.local/bin:$PATH"
 set -a
 source /workspace/.bench_env
