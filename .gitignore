@@ -224,6 +224,7 @@ colab_runs/
 bench_results/.cache/
 bench_results/**/audio/
 bench_results/**/wavs/
+bench_results/**/prep_jobs.json
 *.wav
 *.flac
 *.mp3

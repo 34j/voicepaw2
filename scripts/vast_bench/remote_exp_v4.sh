@@ -40,14 +40,19 @@ uv pip install --python /workspace/.venv/bin/python \
   --extra-index-url https://download.pytorch.org/whl/cu124 \
   --index-strategy unsafe-best-match \
   -e ".[full]" \
-  "transformers>=5.0" "einops" "onnxruntime-gpu" "pyworld-prebuilt" \
+  "transformers>=5.0" "einops" "pyworld-prebuilt" \
   "torchfcpe" "resampy" "munch" "pyyaml"
+
+# Ensure clean single onnxruntime-gpu wheel (avoid mixed onnxruntime + onnxruntime-gpu _pybind_state conflict!)
+uv pip uninstall --python /workspace/.venv/bin/python onnxruntime onnxruntime-gpu 2>/dev/null || true
+uv pip install --python /workspace/.venv/bin/python --no-deps "onnxruntime-gpu"
 
 echo "=== [2/4] Single-Node Multi-GPU Hardware, Imports & HF Token Sanity Gate ==="
 /workspace/.venv/bin/python -c '
-import os, time, torch, transformers, pyworld, torchfcpe, speechmos
+import os, time, torch, transformers, pyworld, torchfcpe, speechmos, onnxruntime
 import voicepaw2.data.genshin
 import scripts.vast_bench.exp_v4
+assert hasattr(onnxruntime, "InferenceSession"), "Broken onnxruntime!"
 n = torch.cuda.device_count()
 assert n >= 1 and torch.cuda.is_bf16_supported()
 assert os.environ.get("HF_TOKEN"), "Missing HF_TOKEN!"

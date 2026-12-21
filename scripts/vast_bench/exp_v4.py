@@ -38,12 +38,18 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pyworld
+try:
+    import pyworld
+except ImportError:
+    pyworld = None  # type: ignore[assignment]
 import soundfile as sf
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-import torchfcpe
+try:
+    import torchfcpe
+except ImportError:
+    torchfcpe = None  # type: ignore[assignment]
 from scipy.ndimage import gaussian_filter1d
 from torch import Tensor, nn
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -2514,6 +2520,258 @@ def stage_evaluate_all(
     return summary_p
 
 
+def stage_finalize_eval(
+    out_dir: Path,
+    data_dir: Path,
+    *,
+    max_clips_default: int = 750,
+    hf_repo: str | None = DEFAULT_HF_REPO,
+    hf_prefix: str = "exp_v4",
+    dry_run: bool = False,
+) -> Path:
+    """Locally score already-synthesized HF eval WAVs, build Blind Web UI, and push results to HF."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    device = torch.device("cuda" if (torch.cuda.is_available() and not dry_run) else "cpu")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wav_dir = out_dir / "wavs"
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    tok = hf_token()
+
+    # 1. Pull all synthesized WAVs from HF exp_v4/wavs/
+    if hf_repo and not dry_run:
+        logger.info("[finalize_eval] Pulling synthesized WAVs from hf://%s/%s/wavs/ ...", hf_repo, hf_prefix)
+        dl_tmp = out_dir / "_hf_wavs_dl"
+        retry_hf(
+            snapshot_download,
+            repo_id=hf_repo,
+            repo_type="model",
+            allow_patterns=[f"{hf_prefix}/wavs/*.wav"],
+            local_dir=str(dl_tmp),
+            token=tok,
+            max_workers=12,
+        )
+        src_wav_dir = dl_tmp / hf_prefix / "wavs"
+        for wp in sorted(src_wav_dir.glob("*.wav")):
+            shutil.copy2(wp, wav_dir / wp.name)
+        shutil.rmtree(dl_tmp, ignore_errors=True)
+    logger.info("[finalize_eval] Found %d synthesized WAVs in %s", len(list(wav_dir.glob("*.wav"))), wav_dir)
+
+    # 2. Load prep_jobs.json from HF cache (or local out_dir)
+    pj_path = out_dir / "prep_jobs.json"
+    if not pj_path.exists():
+        dl_pj = retry_hf(
+            hf_hub_download,
+            repo_id=HF_CACHE_DATASET_REPO,
+            filename=f"{HF_CACHE_SUBDIR}/prep_jobs.json",
+            repo_type="dataset",
+            token=tok,
+        )
+        shutil.copy2(dl_pj, pj_path)
+    pj = json.loads(pj_path.read_text(encoding="utf-8"))
+    jobs: list[dict[str, Any]] = pj["jobs"]
+    speakers: list[dict[str, Any]] = pj["speakers"]
+
+    # 3. Deterministically prepare ONLY the 8 eval speakers locally for exact SOURCE & TARGET reference WAVs!
+    eval_speakers = set(EVAL_TARGET_FEMALES) | set(UNSEEN_EVAL_MALES_V4) | {SEEN_DEEP_EVAL_MALE}
+    wav_root = data_dir / "wavs"
+    wav_root.mkdir(parents=True, exist_ok=True)
+    missing_spks = [s for s in sorted(eval_speakers) if not (wav_root / s).exists() or not any((wav_root / s).glob("*.wav"))]
+    if missing_spks:
+        logger.info("[finalize_eval] Deterministically preparing %d eval speakers locally: %s", len(missing_spks), missing_spks)
+        plan = discover_major_japanese_501plus()
+        plan_by_name = {name: (sid, rel_path, hint) for sid, (name, rel_path, hint) in enumerate(plan)}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {}
+            for name in missing_spks:
+                sid, rel_path, hint = plan_by_name[name]
+                cap = 1800 if name in EVAL_TARGET_FEMALES else max_clips_default
+                futs[
+                    pool.submit(
+                        _prepare_single_speaker,
+                        spk_id=sid,
+                        speaker_name=name,
+                        archive_rel=rel_path,
+                        gender_hint=hint,
+                        is_unseen=False,
+                        out_root=data_dir,
+                        wav_root=wav_root,
+                        target_sr=SR,
+                        max_clips_per_speaker=cap,
+                        val_clips_per_speaker=6,
+                        min_duration=1.2,
+                        max_duration=14.0,
+                        clean_filter=True,
+                        cleanup_zips=True,
+                    )
+                ] = name
+            for fut in as_completed(futs):
+                fut.result()
+                logger.info("  Prepared local eval reference speaker: %s", futs[fut])
+
+    def _local_wav(remote_path: str) -> str:
+        p = Path(remote_path)
+        return str(wav_root / p.parent.name / p.name)
+
+    # Pick target reference WAVs (~3.0s clean clip) + 15 train clips per target for FourJudgeEvaluator centroids
+    ref_wav_by_tgt: dict[str, str] = {}
+    tgt_train_wavs: dict[str, list[str]] = {}
+    for tgt in EVAL_TARGET_FEMALES:
+        t_jobs = [j for j in jobs if j["split"] == "train" and j["speaker"] == tgt]
+        local_list = [_local_wav(j["wav_path"]) for j in t_jobs[:30] if Path(_local_wav(j["wav_path"])).exists()]
+        tgt_train_wavs[tgt] = local_list[:15]
+        # Pick ~3s reference clip for Web UI TARGET VOICE player
+        best_ref = local_list[0]
+        best_diff = 1e9
+        for lp in local_list[:25]:
+            info = sf.info(lp)
+            diff = abs(info.duration - 3.2)
+            if diff < best_diff:
+                best_diff = diff
+                best_ref = lp
+        ref_wav_by_tgt[tgt] = best_ref
+
+    # 4. Reconstruct the exact 122 evaluation records matching stage_evaluate_all
+    records: list[dict[str, Any]] = []
+
+    def _add(tab: str, pk: str, tier: str, sys_n: str, j: dict[str, Any], tgt: str, wp: Path) -> None:
+        if not wp.exists():
+            raise FileNotFoundError(f"Expected synthesized WAV missing: {wp}")
+        src_lp = _local_wav(j["wav_path"])
+        if not Path(src_lp).exists():
+            raise FileNotFoundError(f"Expected local source WAV missing: {src_lp}")
+        records.append({
+            "tab": tab, "pair_key": pk, "tier": tier, "system": sys_n,
+            "src_speaker": j["speaker"], "tgt_speaker": tgt,
+            "src_wav": src_lp, "wav_path": str(wp),
+            "gt_text": j.get("text", ""), "rtf": 0.0,
+        })
+
+    # Tab 1: Reverse-Parallel 1-to-1
+    for src_m in ONE_TO_ONE_MALES_V4:
+        test_jobs = [j for j in jobs if j["split"] == "unseen_test" and j["speaker"] == src_m][:2]
+        for tgt in SPECIALIST_TARGETS:
+            for k, j in enumerate(test_jobs):
+                pk = f"t1_{src_m}_to_{tgt}_{k:02d}"
+                tier = f"unseen_{src_m.lower()}_to_{tgt.lower()}"
+                for sys_n in (
+                    "01_massive_base_zeroshot",
+                    "02_target_specialist_zeroshot",
+                    "03_revbt_1to1_full177m",
+                    "04_revbt_1to1_plus_coral",
+                    "05_revbt_1to1_drop_src_rms",
+                ):
+                    _add("rev_one2one", pk, tier, sys_n, j, tgt, wav_dir / f"{pk}_{sys_n}.wav")
+
+    # Tab 2: Multi-Target Zero-Shot
+    male_eval_jobs = [
+        ("seen_deep_93hz", [j for j in jobs if j["split"] == "val" and j["speaker"] == SEEN_DEEP_EVAL_MALE][:1]),
+        ("unseen_deep_127hz", [j for j in jobs if j["split"] == "unseen_test" and j["speaker"] == "Neuvillette"][:1]),
+        ("unseen_normal_140hz", [j for j in jobs if j["split"] == "unseen_test" and j["speaker"] == "Childe"][:1]),
+        ("unseen_smooth_130hz", [j for j in jobs if j["split"] == "unseen_test" and j["speaker"] == "Kaeya"][:1]),
+    ]
+    for tier, m_jobs in male_eval_jobs:
+        if not m_jobs:
+            continue
+        j = m_jobs[0]
+        for tgt in EVAL_TARGET_FEMALES:
+            pk = f"t2_{j['speaker']}_to_{tgt}"
+            sys_list = ["massive_base_95spk_16step", "massive_base_95spk_8step", "massive_base_drop_rms"]
+            if tgt in SPECIALIST_TARGETS:
+                sys_list.append("target_specialist_16step")
+            for sys_n in sys_list:
+                _add("multi_target", pk, tier, sys_n, j, tgt, wav_dir / f"{pk}_{sys_n}.wav")
+
+    # Tab 3: Pitch & Prosody
+    for idx_t, tgt in enumerate(EVAL_TARGET_FEMALES):
+        m_list = male_eval_jobs[idx_t % len(male_eval_jobs)][1]
+        if not m_list:
+            continue
+        j = m_list[0]
+        pk = f"t3_{j['speaker']}_to_{tgt}"
+        for sys_n in ("pitch_00_linear", "pitch_05_fujisaki", "pitch_longctx_64fem_060"):
+            _add("pitch_64fem", pk, f"tgt_{tgt.lower()}", sys_n, j, tgt, wav_dir / f"{pk}_{sys_n}.wav")
+
+    # Tab 4: Tier 0 Sanity Gate
+    for tgt in EVAL_TARGET_FEMALES:
+        val_js = [j for j in jobs if j["split"] == "val" and j["speaker"] == tgt][:1]
+        if not val_js:
+            continue
+        j = val_js[0]
+        pk = f"t4_tier0_{tgt}"
+        sys_list = ["orig_gt", "bigvgan_gt", "massive_base_95spk"]
+        if tgt in SPECIALIST_TARGETS:
+            sys_list.append("target_specialist")
+        for sys_n in sys_list:
+            _add("tier0", pk, "tier0_same_fem", sys_n, j, tgt, wav_dir / f"{pk}_{sys_n}.wav")
+
+    logger.info("[finalize_eval] Matched all %d / %d synthesized WAVs! Running FourJudgeEvaluator on %s...", len(records), len(list(wav_dir.glob("*.wav"))), device)
+    mel_ext_cpu = BigVGANMelSpectrogram().cpu().eval()
+    judge = FourJudgeEvaluator(device=device)
+    for tgt, wps in tgt_train_wavs.items():
+        judge.register_target_speaker(tgt, wps)
+    for i, r in enumerate(records):
+        ws, sr_s = sf.read(r["src_wav"], dtype="float32")
+        if sr_s != SR:
+            ws = resample_audio(ws, sr_s, SR)
+        wc, sr_c = sf.read(r["wav_path"], dtype="float32")
+        if sr_c != SR:
+            wc = resample_audio(wc, sr_c, SR)
+        m = judge.evaluate_pair(src_wav_24k=ws, conv_wav_24k=wc, target_speaker=r["tgt_speaker"], gt_text=r["gt_text"])
+        m.update(band_forensics(wc, mel_ext_cpu))
+        r["metrics"] = m
+        if (i + 1) % 20 == 0 or (i + 1) == len(records):
+            logger.info("  Scored %d / %d clips", i + 1, len(records))
+    judge.unload_gpu_judges()
+
+    (out_dir / "results.json").write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+    lines = [
+        "# voicepaw2 `exp_v4` — Massive 95-Speaker Genshin + VIB-DeMasc + Harmonic Sharpness + Reverse-Parallel 1-to-1",
+        f"- **Dataset:** 100% Japanese Genshin `501-plus` ({len(speakers)} major characters, {sum(1 for j in jobs if j['split']=='train'):,} train clips, deepest males in base, zero JVS).",
+        "- **Targets:** `Nahida`, `Furina`, `Klee`, `Navia` (with Target Reference audio in Web UI).",
+        "- **Weights:** All checkpoints uploaded immediately to `437aewuh/voicepaw2-checkpoints/exp_v4/checkpoints/`.",
+        "",
+    ]
+    tab_titles = {
+        "rev_one2one": "## Tab 1: Reverse-Parallel Back-Translation 1-to-1 vs Zero-Shot (`Neuvillette` & `Childe` -> `Nahida` & `Furina`)",
+        "multi_target": "## Tab 2: Multi-Target Zero-Shot (`Nahida`, `Furina`, `Klee`, `Navia`)",
+        "pitch_64fem": "## Tab 3: Pitch & Prosody (`Linear` vs `Fujisaki 0.5` vs `LongCtx-64fem`)",
+        "tier0": "## Tab 4: Tier 0 Sanity Gate (`Nahida`, `Furina`, `Klee`, `Navia`)",
+    }
+    for tab_k, heading in tab_titles.items():
+        lines.append(heading)
+        lines.append("| System | flat 1-4k ↓ | mel dF ↑ | Anti-Male ↑ | Sim Tgt ↑ | Sim Src ↓ | JA CER ↓ | F0 Hz (r) |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        sub = [r for r in records if r["tab"] == tab_k]
+        by_sys: dict[str, list[dict[str, Any]]] = {}
+        for r in sub:
+            by_sys.setdefault(r["system"], []).append(r)
+        for sys_n, grp in sorted(by_sys.items()):
+            def _avg(key: str) -> float:
+                vals = [float(x["metrics"].get(key, float("nan"))) for x in grp]
+                vals = [v for v in vals if math.isfinite(v)]
+                return float(np.mean(vals)) if vals else float("nan")
+            cer_v = _avg("cer")
+            cer_s = f"{cer_v * 100:.1f}%" if math.isfinite(cer_v) else "—"
+            lines.append(
+                f"| `{sys_n}` | **{_avg('flat_1_4k'):.3f}** | {_avg('mel_dF'):.3f} | "
+                f"{_avg('anti_male_margin'):+.3f} | {_avg('sim_tgt'):.3f} | {_avg('sim_src'):.3f} | "
+                f"{cer_s} | {_avg('conv_med_f0_hz'):.0f} ({_avg('f0_corr'):.2f}) |"
+            )
+        lines.append("")
+
+    summary_p = out_dir / "SUMMARY.md"
+    summary_p.write_text("\n".join(lines), encoding="utf-8")
+    gal_html = build_v4_blind_gallery(out_dir, records, ref_wav_by_tgt)
+    logger.info("Built 4-tab blind Web UI (with SOURCE + TARGET VOICE!) -> %s", gal_html)
+
+    if not dry_run and hf_repo:
+        hf_push_file(summary_p, f"{hf_prefix}/SUMMARY.md", repo_id=hf_repo)
+        hf_push_file(out_dir / "results.json", f"{hf_prefix}/results.json", repo_id=hf_repo)
+        hf_push_folder(out_dir / "gallery", f"{hf_prefix}/gallery", repo_id=hf_repo)
+    return summary_p
+
+
 # ---------------------------------------------------------------------------
 # 10. Multi-Stage CLI
 # ---------------------------------------------------------------------------
@@ -2522,7 +2780,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="voicepaw2 exp_v4 massive Genshin-only single-node suite")
     ap.add_argument("--stage", type=str, default="all", choices=[
         "all", "pull_cache", "prep_data", "extract_shard", "merge_meta", "train_base",
-        "train_specialist", "train_f0", "train_revbt", "eval",
+        "train_specialist", "train_f0", "train_revbt", "eval", "finalize_eval",
     ])
     ap.add_argument("--data-dir", type=Path, default=Path("/workspace/data/exp_v4_genshin"))
     ap.add_argument("--out-dir", type=Path, default=Path("/workspace/exp_v4_out"))
@@ -2598,6 +2856,12 @@ def main() -> None:
         return
     if args.stage == "eval":
         stage_evaluate_all(args.out_dir, hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run)
+        return
+    if args.stage == "finalize_eval":
+        stage_finalize_eval(
+            args.out_dir, args.data_dir, max_clips_default=args.max_clips_default,
+            hf_repo=args.hf_repo, hf_prefix=args.hf_prefix, dry_run=args.dry_run,
+        )
         return
 
     # Full sequential pipeline (ideal for --dry-run or 1-GPU run)
