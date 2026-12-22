@@ -45,11 +45,12 @@ from .exp_v6 import (
 from .f0_simple_methods import (
     SIMPLE_F0_PRESETS,
     TARGET_F0_DEFAULTS,
+    compute_lung_air_depletion,
     extract_mora_nuclei,
     transform_f0_simple,
 )
 from .local_encoder_and_f0_lab import load_target_ref_mels, pull_local_models
-from .plot_exp_v6_forensics import extract_fcpe_f0
+from .plot_exp_v6_forensics import extract_fcpe_f0, extract_rms_db
 
 LAB_DIR = Path("/home/z/voicepaw2/bench_results/exp_v6_local_lab")
 SAVED_TAKES_DIR = LAB_DIR / "manual_takes"
@@ -131,6 +132,7 @@ class LocalStudioEngine:
             with torch.no_grad():
                 f0 = extract_fcpe_f0(fcpe, w, nf, self.dev)
                 uv = (f0 > 45.0).astype(np.float32)
+                rms_db = extract_rms_db(w, nf)
                 p_zs = e_zs.predict_simplex(c_t, tau=0.5, top_k=4).cpu()
                 p_self = e_self.predict_simplex(c_t, tau=0.5, top_k=4).cpu()
                 p_jn = e_jn.predict_simplex(c_t, tau=0.5, top_k=4).cpu() if is_user else p_zs
@@ -154,7 +156,7 @@ class LocalStudioEngine:
             self.clips[cid] = {
                 "id": cid, "label": label, "text": txt, "wav": w, "nf": nf,
                 "dur_s": round(float(nf * BIGVGAN_HOP / SR), 3),
-                "c_t": c_t.cpu(), "f0": f0, "uv": uv,
+                "c_t": c_t.cpu(), "f0": f0, "uv": uv, "rms_db": rms_db,
                 "p_zs": p_zs, "p_self": p_self, "p_jn": p_jn,
                 "ids": ids, "morae": morae, "runs": runs,
                 "src_med_hz": round(float(np.median(f0[uv > 0.5])) if (uv > 0.5).any() else 130.0, 1),
@@ -183,28 +185,53 @@ class LocalStudioEngine:
         self._legacy_net = net
         return net
 
-    def compute_f0(self, clip_id: str, params: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+    def compute_f0_and_telemetry(self, clip_id: str, params: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         cl = self.clips[clip_id]
+        method = str(params.get("method", "lung_air_cumulative"))
+        lung_reset = str(params.get("lung_reset_mode", "breath_only"))
+        energy_exp = float(params.get("energy_exp", 1.0))
+        leaky = float(params.get("leaky_refill", 0.0))
+        if method == "subglottal_leaky_tank" and leaky <= 0.0:
+            leaky = 0.85
         f0_out = transform_f0_simple(
             cl["f0"], cl["uv"], cl["ids"],
-            method=str(params.get("method", "decl_undo_tail_lift")),
+            rms_db=cl["rms_db"],
+            method=method,
             target_med_hz=float(params.get("target_med_hz", 276.0)),
             shift_st=float(params.get("shift_st", 13.0)),
             swing_scale=float(params.get("swing_scale", 0.70)),
-            decl_undo_st_s=float(params.get("decl_undo_st_s", 3.0)),
-            tail_lift_st=float(params.get("tail_lift_st", 3.0)),
-            tail_ms=float(params.get("tail_ms", 230.0)),
-            smooth_ms=float(params.get("smooth_ms", 18.0)),
+            decl_undo_st_s=float(params.get("decl_undo_st_s", 2.5)),
+            tail_lift_st=float(params.get("tail_lift_st", 1.2)),
+            tail_ms=float(params.get("tail_ms", 220.0)),
+            smooth_ms=float(params.get("smooth_ms", 14.0)),
             floor_hz=float(params.get("floor_hz", 200.0)),
             ceil_hz=float(params.get("ceil_hz", 365.0)),
             use_soft_clamp=bool(params.get("use_soft_clamp", True)),
             mora_hl_step_st=float(params.get("mora_hl_step_st", 3.8)),
             mora_decl_st_s=float(params.get("mora_decl_st_s", -2.0)),
             hybrid_mora_weight=float(params.get("hybrid_mora_weight", 0.55)),
+            lung_reset_mode=lung_reset,
+            air_lift_st=float(params.get("air_lift_st", 3.5)),
+            air_knee=float(params.get("air_knee", 0.25)),
+            air_power=float(params.get("air_power", 2.2)),
+            energy_sag_st_db=float(params.get("energy_sag_st_db", 0.14)),
+            sag_power=float(params.get("sag_power", 1.5)),
+            energy_exp=energy_exp,
+            leaky_refill=leaky,
+            auto_decorr_ratio=float(params.get("auto_decorr_ratio", 0.80)),
             preserve_cf0=bool(params.get("preserve_cf0", True)),
             anchor_deltas_st=params.get("anchors"),
         )
         uv_eff = np.where(cl["ids"] == BREATH_ID, 0.0, cl["uv"]).astype(np.float32)
+        u_air, sag_db = compute_lung_air_depletion(
+            cl["rms_db"], uv_eff, cl["ids"],
+            reset_mode=lung_reset, energy_exp=energy_exp,
+            leaky_refill=leaky if method == "subglottal_leaky_tank" else 0.0,
+        )
+        return f0_out, uv_eff, u_air, sag_db
+
+    def compute_f0(self, clip_id: str, params: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        f0_out, uv_eff, _, _ = self.compute_f0_and_telemetry(clip_id, params)
         return f0_out, uv_eff
 
     def synthesize_sine(self, clip_id: str, params: dict[str, Any]) -> bytes:
@@ -359,15 +386,18 @@ STUDIO_HTML = r"""<!doctype html>
           </select>
         </div>
         <div>
-          <label>Simple F0 Preset</label>
+          <label>F0 Method Preset (Energy / Lung-Air &amp; Simple)</label>
           <select id="presetSel" onchange="applyPreset()">
-            <option value="decl_undo_soft">Declination Undo + Tail Lift + Soft Clamp</option>
-            <option value="decl_undo">Declination Undo + Clause-End Lift</option>
+            <option value="lung_cum">★ Lung-Air Depletion (Nonlinear u^p, &lt;breath&gt;-Reset)</option>
+            <option value="leaky_tank">★ Subglottal Leaky Lung Tank + Energy Sag</option>
+            <option value="energy_sag">★ Instantaneous Energy-Sag Lift (dB^q)</option>
+            <option value="auto_reg">★ Auto Energy+Air Decorrelation (Per-Clip Fit)</option>
             <option value="compress">Swing Compress 0.65x</option>
-            <option value="const13">Pure +13 st Shift (100% original contour)</option>
             <option value="meanstd">Log-F0 Median Match (swing 1.0x)</option>
+            <option value="decl_undo_soft">Time-Based Declination Undo + Soft Clamp</option>
+            <option value="const13">Pure +13 st Shift (100% original contour)</option>
             <option value="mora2">Pure 2-Level Binary Mora (L/H) Spline</option>
-            <option value="hybrid">Hybrid 55% 2-Level Mora + 1.12x Tempo</option>
+            <option value="hybrid">Hybrid 55% 2-Level Mora + DeclUndo</option>
             <option value="raw">No Method (Raw Source F0)</option>
           </select>
         </div>
@@ -394,17 +424,31 @@ STUDIO_HTML = r"""<!doctype html>
     <canvas id="f0Canvas" width="1400" height="340"></canvas>
     <div style="margin-top:12px;" class="ctrl-grid">
       <div><label>Target Median Hz <span class="val" id="v_med">276</span></label><input id="s_med" type="range" min="180" max="400" step="2" value="276" oninput="updateCurve()"></div>
-      <div><label>Swing Scale <span class="val" id="v_swing">0.70</span></label><input id="s_swing" type="range" min="0.25" max="1.35" step="0.05" value="0.70" oninput="updateCurve()"></div>
-      <div><label>Declination Undo (st/s) <span class="val" id="v_decl">3.2</span></label><input id="s_decl" type="range" min="-2.0" max="6.0" step="0.2" value="3.2" oninput="updateCurve()"></div>
-      <div><label>Clause-End Lift (st) <span class="val" id="v_tail">3.2</span></label><input id="s_tail" type="range" min="-4.0" max="7.0" step="0.2" value="3.2" oninput="updateCurve()"></div>
-      <div><label>Micro-Smooth (ms) <span class="val" id="v_sm">20</span></label><input id="s_sm" type="range" min="0" max="45" step="2" value="20" oninput="updateCurve()"></div>
+      <div><label>Swing Scale <span class="val" id="v_swing">0.72</span></label><input id="s_swing" type="range" min="0.25" max="1.35" step="0.05" value="0.72" oninput="updateCurve()"></div>
+      <div><label>Lung Reset Mode</label>
+        <select id="s_lreset" onchange="updateCurve()">
+          <option value="breath_only">Real &lt;breath&gt; Only (No reset on silent pause!)</option>
+          <option value="every_pause">Every Pause (&gt;=150ms)</option>
+          <option value="whole_clip">Whole Clip (Single Lungful)</option>
+        </select>
+      </div>
+      <div><label>Lung Air Lift (st) <span class="val" id="v_alift">4.0</span></label><input id="s_alift" type="range" min="0.0" max="9.0" step="0.2" value="4.0" oninput="updateCurve()"></div>
+      <div><label>Air Knee (full-lung flat %) <span class="val" id="v_aknee">0.25</span></label><input id="s_aknee" type="range" min="0.00" max="0.65" step="0.05" value="0.25" oninput="updateCurve()"></div>
+      <div><label>Air Nonlinearity (p: u^p) <span class="val" id="v_apow">2.2</span></label><input id="s_apow" type="range" min="0.6" max="4.0" step="0.1" value="2.2" oninput="updateCurve()"></div>
+      <div><label>Energy-Sag Lift (st/dB) <span class="val" id="v_esag">0.15</span></label><input id="s_esag" type="range" min="0.00" max="0.50" step="0.01" value="0.15" oninput="updateCurve()"></div>
+      <div><label>Energy-Sag Nonlinearity (q) <span class="val" id="v_spow">1.5</span></label><input id="s_spow" type="range" min="0.8" max="2.8" step="0.1" value="1.5" oninput="updateCurve()"></div>
+      <div><label>Air Burn Exp (RMS^γ) <span class="val" id="v_eexp">1.0</span></label><input id="s_eexp" type="range" min="0.5" max="2.5" step="0.1" value="1.0" oninput="updateCurve()"></div>
+      <div><label>Leaky Tank Refill / Auto Ratio <span class="val" id="v_lref">0.85</span></label><input id="s_lref" type="range" min="0.20" max="1.40" step="0.05" value="0.85" oninput="updateCurve()"></div>
+      <div><label>Time DeclUndo (st/s) <span class="val" id="v_decl">2.5</span></label><input id="s_decl" type="range" min="-2.0" max="6.0" step="0.2" value="2.5" oninput="updateCurve()"></div>
+      <div><label>Clause-End Lift (st) <span class="val" id="v_tail">1.2</span></label><input id="s_tail" type="range" min="-4.0" max="7.0" step="0.2" value="1.2" oninput="updateCurve()"></div>
+      <div><label>Micro-Smooth (ms) <span class="val" id="v_sm">12</span></label><input id="s_sm" type="range" min="0" max="45" step="2" value="12" oninput="updateCurve()"></div>
       <div><label>Mora L↔H Step (st) <span class="val" id="v_mstep">3.8</span></label><input id="s_mstep" type="range" min="1.0" max="6.5" step="0.2" value="3.8" oninput="updateCurve()"></div>
-      <div><label>Tempo Scale <span class="val" id="v_tempo">1.00</span></label><input id="s_tempo" type="range" min="0.85" max="1.25" step="0.02" value="1.00" oninput="updateCurve()"></div>
-      <div><label>Const Shift (st) <span class="val" id="v_shift">13.0</span></label><input id="s_shift" type="range" min="6.0" max="19.0" step="0.5" value="13.0" oninput="updateCurve()"></div>
-      <div><label>Soft Floor/Ceil &amp; Breath</label>
-        <div style="display:flex; gap:10px; font-size:12px; margin-top:4px;">
+      <div><label>Tempo / Shift <span class="val" id="v_tempo">1.00</span></label><input id="s_tempo" type="range" min="0.85" max="1.25" step="0.02" value="1.00" oninput="updateCurve()"></div>
+      <div><label>Options &amp; Overlays</label>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; font-size:11px; margin-top:4px;">
           <label><input id="c_clamp" type="checkbox" checked onchange="updateCurve()"> Soft Clamp</label>
-          <label><input id="c_cf0" type="checkbox" checked onchange="updateCurve()"> Keep Consonant CF0</label>
+          <label><input id="c_cf0" type="checkbox" checked onchange="updateCurve()"> Keep CF0</label>
+          <label><input id="c_energy" type="checkbox" checked onchange="drawCanvas()"> Show Lung Air &amp; RMS</label>
           <label><input id="c_mute" type="checkbox"> Mute &lt;breath&gt;</label>
         </div>
       </div>
@@ -453,9 +497,11 @@ STUDIO_HTML = r"""<!doctype html>
 let CLIPS = [];
 let CUR_CLIP = null;
 let CUR_F0 = [];
+let CUR_UAIR = [];
+let CUR_SAG = [];
 let ANCHORS = []; // [{t, delta_st}]
 let DRAG_IDX = -1;
-let CURRENT_METHOD = "decl_undo_tail_lift";
+let CURRENT_METHOD = "lung_air_cumulative";
 let TARGET_DEFAULTS = {
   Nahida: {med:276, floor:200, ceil:370},
   Furina: {med:265, floor:185, ceil:365},
@@ -478,12 +524,21 @@ function getParams() {
     method: CURRENT_METHOD,
     target_med_hz: parseFloat(document.getElementById('s_med').value),
     swing_scale: parseFloat(document.getElementById('s_swing').value),
+    lung_reset_mode: document.getElementById('s_lreset').value,
+    air_lift_st: parseFloat(document.getElementById('s_alift').value),
+    air_knee: parseFloat(document.getElementById('s_aknee').value),
+    air_power: parseFloat(document.getElementById('s_apow').value),
+    energy_sag_st_db: parseFloat(document.getElementById('s_esag').value),
+    sag_power: parseFloat(document.getElementById('s_spow').value),
+    energy_exp: parseFloat(document.getElementById('s_eexp').value),
+    leaky_refill: parseFloat(document.getElementById('s_lref').value),
+    auto_decorr_ratio: parseFloat(document.getElementById('s_lref').value),
     decl_undo_st_s: parseFloat(document.getElementById('s_decl').value),
     tail_lift_st: parseFloat(document.getElementById('s_tail').value),
     smooth_ms: parseFloat(document.getElementById('s_sm').value),
     mora_hl_step_st: parseFloat(document.getElementById('s_mstep').value),
     tempo_scale: parseFloat(document.getElementById('s_tempo').value),
-    shift_st: parseFloat(document.getElementById('s_shift').value),
+    shift_st: 13.0,
     floor_hz: td.floor,
     ceil_hz: td.ceil,
     use_soft_clamp: document.getElementById('c_clamp').checked,
@@ -494,7 +549,12 @@ function getParams() {
 }
 
 function syncSliderLabels() {
-  for (const [sid, vid] of [['s_med','v_med'],['s_swing','v_swing'],['s_decl','v_decl'],['s_tail','v_tail'],['s_sm','v_sm'],['s_mstep','v_mstep'],['s_tempo','v_tempo'],['s_shift','v_shift']]) {
+  for (const [sid, vid] of [
+    ['s_med','v_med'],['s_swing','v_swing'],['s_alift','v_alift'],['s_aknee','v_aknee'],
+    ['s_apow','v_apow'],['s_esag','v_esag'],['s_spow','v_spow'],['s_eexp','v_eexp'],
+    ['s_lref','v_lref'],['s_decl','v_decl'],['s_tail','v_tail'],['s_sm','v_sm'],
+    ['s_mstep','v_mstep'],['s_tempo','v_tempo'],
+  ]) {
     document.getElementById(vid).textContent = document.getElementById(sid).value;
   }
 }
@@ -510,13 +570,16 @@ function onTargetChange() {
 function applyPreset() {
   const p = document.getElementById('presetSel').value;
   const set = (id, v) => { document.getElementById(id).value = v; };
-  if (p === 'decl_undo_soft') { CURRENT_METHOD = 'decl_undo_tail_lift'; set('s_swing', 0.70); set('s_decl', 3.2); set('s_tail', 3.2); set('s_sm', 22); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
-  else if (p === 'decl_undo') { CURRENT_METHOD = 'decl_undo_tail_lift'; set('s_swing', 0.72); set('s_decl', 3.2); set('s_tail', 3.0); set('s_sm', 16); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = false; }
-  else if (p === 'compress')  { CURRENT_METHOD = 'mean_std_match'; set('s_swing', 0.65); set('s_sm', 14); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
-  else if (p === 'const13')   { CURRENT_METHOD = 'const_shift'; set('s_shift', 13.0); set('s_sm', 0); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = false; }
+  if (p === 'lung_cum')       { CURRENT_METHOD = 'lung_air_cumulative'; set('s_swing', 0.72); set('s_alift', 4.0); set('s_aknee', 0.25); set('s_apow', 2.2); set('s_sm', 12); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'leaky_tank'){ CURRENT_METHOD = 'subglottal_leaky_tank'; set('s_swing', 0.72); set('s_alift', 3.4); set('s_aknee', 0.20); set('s_apow', 2.2); set('s_esag', 0.14); set('s_spow', 1.5); set('s_lref', 0.85); set('s_sm', 12); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'energy_sag'){ CURRENT_METHOD = 'energy_coupled_sag'; set('s_swing', 0.72); set('s_esag', 0.20); set('s_spow', 1.6); set('s_sm', 12); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'auto_reg')  { CURRENT_METHOD = 'adaptive_energy_regression'; set('s_swing', 0.74); set('s_aknee', 0.20); set('s_apow', 2.0); set('s_spow', 1.5); set('s_lref', 0.85); set('s_sm', 12); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'decl_undo_soft') { CURRENT_METHOD = 'decl_undo_tail_lift'; set('s_swing', 0.70); set('s_decl', 2.5); set('s_tail', 1.2); set('s_sm', 14); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'compress')  { CURRENT_METHOD = 'mean_std_match'; set('s_swing', 0.65); set('s_sm', 10); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'const13')   { CURRENT_METHOD = 'const_shift'; set('s_sm', 0); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = false; }
   else if (p === 'meanstd')   { CURRENT_METHOD = 'mean_std_match'; set('s_swing', 1.00); set('s_sm', 0); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = false; }
   else if (p === 'mora2')     { CURRENT_METHOD = 'mora_2level_spline'; set('s_mstep', 3.8); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
-  else if (p === 'hybrid')    { CURRENT_METHOD = 'hybrid_mora'; set('s_mstep', 3.8); set('s_swing', 0.70); set('s_decl', 3.0); set('s_tail', 3.0); set('s_tempo', 1.12); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'hybrid')    { CURRENT_METHOD = 'hybrid_mora'; set('s_mstep', 3.8); set('s_swing', 0.70); set('s_decl', 2.4); set('s_tail', 1.0); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
   else if (p === 'raw')       { CURRENT_METHOD = 'no_method'; }
   updateCurve();
 }
@@ -543,6 +606,8 @@ async function updateCurve() {
     });
     const d = await r.json();
     CUR_F0 = d.f0;
+    CUR_UAIR = d.u_air || [];
+    CUR_SAG = d.sag_db || [];
     drawCanvas();
   }, 40);
 }
@@ -601,6 +666,41 @@ function drawCanvas() {
       ctx.font = '10px monospace';
       ctx.fillText(run.tok === '<breath>' ? 'BR' : run.tok, xOf((run.t0 + run.t1) / 2) - 5, 14);
     }
+  }
+
+  // Optional Used Lung Air (purple fill at bottom) & RMS Energy Sag (amber dotted) telemetry overlay!
+  if (document.getElementById('c_energy')?.checked && CUR_UAIR.length > 1) {
+    const baseH = H - 30;
+    const bandH = 88;
+    ctx.fillStyle = 'rgba(168,85,247,0.22)';
+    ctx.strokeStyle = 'rgba(192,132,252,0.85)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(xOf(0), baseH);
+    for (let i = 0; i < CUR_UAIR.length; i++) {
+      const x = xOf((i / Math.max(1, CUR_UAIR.length - 1)) * dur);
+      const y = baseH - Math.min(1, Math.max(0, CUR_UAIR[i])) * bandH;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(xOf(dur), baseH);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    if (CUR_SAG.length > 1) {
+      ctx.strokeStyle = 'rgba(251,191,36,0.65)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let i = 0; i < CUR_SAG.length; i++) {
+        const x = xOf((i / Math.max(1, CUR_SAG.length - 1)) * dur);
+        const y = baseH - Math.min(1, Math.max(0, CUR_SAG[i] / 18.0)) * bandH;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#d8b4fe';
+    ctx.font = '10px monospace';
+    ctx.fillText('Purple=Used Lung Air (0..100%) | Yellow=Energy Sag (dB)', 56, H - 10);
   }
 
   // Draw Source F0 (gray)
@@ -895,8 +995,12 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
             u = urllib.parse.urlparse(self.path)
             if u.path == "/api/preview_f0":
-                f0_out, _ = engine.compute_f0(body["clip"], body.get("params", {}))
-                self._send_json({"f0": [round(float(x), 1) for x in f0_out[::2]]})
+                f0_out, _, u_air, sag_db = engine.compute_f0_and_telemetry(body["clip"], body.get("params", {}))
+                self._send_json({
+                    "f0": [round(float(x), 1) for x in f0_out[::2]],
+                    "u_air": [round(float(x), 3) for x in u_air[::2]],
+                    "sag_db": [round(float(x), 2) for x in sag_db[::2]],
+                })
                 return
             if u.path == "/api/synth_sine":
                 data = engine.synthesize_sine(body["clip"], body.get("params", {}))
