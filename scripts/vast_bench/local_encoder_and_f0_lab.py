@@ -254,23 +254,21 @@ def main() -> None:
     # EXPERIMENT A: Controlled Anti-Male Encoder Showdown (IDENTICAL Clean F0!)
     # =========================================================================
     print("=== Experiment A: Controlled Anti-Male Encoder Showdown (Fixed Clean F0) ===", flush=True)
-    # Fixed clean F0 per clip & target: `decl_undo_tail_lift` + soft clamp (ZERO accent flipping!)
+    # Fixed clean F0 per clip & target: clean Log-F0 median match (`f0_02`) — ZERO smoothing, ZERO tail-hook, ZERO CF0 loss!
     fixed_f0_map: dict[tuple[str, int, str], tuple[np.ndarray, np.ndarray]] = {}
     for cl in src_clips:
         for tgt in ("Nahida", "Furina"):
             td = TARGET_F0_DEFAULTS[tgt]
             f0_clean = transform_f0_simple(
                 cl["f0"], cl["uv"], cl["ids_lora"],
-                method="decl_undo_tail_lift",
+                method="mean_std_match",
                 target_med_hz=td["med_hz"],
-                swing_scale=0.70,
-                decl_undo_st_s=3.2,
-                tail_lift_st=3.0,
-                tail_ms=230.0,
-                smooth_ms=18.0,
+                swing_scale=0.80,
+                smooth_ms=0.0,
                 floor_hz=td["floor_hz"],
                 ceil_hz=td["ceil_hz"],
                 use_soft_clamp=True,
+                preserve_cf0=True,
             )
             uv_eff = np.where(cl["ids_lora"] == BREATH_ID, 0.0, cl["uv"]).astype(np.float32)
             fixed_f0_map[(cl["spk"], cl["utt"], tgt)] = (f0_clean, uv_eff)

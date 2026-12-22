@@ -201,6 +201,7 @@ class LocalStudioEngine:
             mora_hl_step_st=float(params.get("mora_hl_step_st", 3.8)),
             mora_decl_st_s=float(params.get("mora_decl_st_s", -2.0)),
             hybrid_mora_weight=float(params.get("hybrid_mora_weight", 0.55)),
+            preserve_cf0=bool(params.get("preserve_cf0", True)),
             anchor_deltas_st=params.get("anchors"),
         )
         uv_eff = np.where(cl["ids"] == BREATH_ID, 0.0, cl["uv"]).astype(np.float32)
@@ -403,6 +404,7 @@ STUDIO_HTML = r"""<!doctype html>
       <div><label>Soft Floor/Ceil &amp; Breath</label>
         <div style="display:flex; gap:10px; font-size:12px; margin-top:4px;">
           <label><input id="c_clamp" type="checkbox" checked onchange="updateCurve()"> Soft Clamp</label>
+          <label><input id="c_cf0" type="checkbox" checked onchange="updateCurve()"> Keep Consonant CF0</label>
           <label><input id="c_mute" type="checkbox"> Mute &lt;breath&gt;</label>
         </div>
       </div>
@@ -485,6 +487,7 @@ function getParams() {
     floor_hz: td.floor,
     ceil_hz: td.ceil,
     use_soft_clamp: document.getElementById('c_clamp').checked,
+    preserve_cf0: document.getElementById('c_cf0').checked,
     mute_breath: document.getElementById('c_mute').checked,
     anchors: ANCHORS,
   };

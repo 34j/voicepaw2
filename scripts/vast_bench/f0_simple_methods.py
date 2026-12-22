@@ -29,13 +29,13 @@ TARGET_F0_DEFAULTS: dict[str, dict[str, float]] = {
 
 
 def find_breath_groups(uv: np.ndarray, phon_ids: np.ndarray | None = None, min_gap_frames: int = 14) -> list[tuple[int, int]]:
-    """Split frame sequence into contiguous speech breath groups separated by >=150ms silence or <breath>."""
+    """Split frame sequence into breath groups ONLY on true unvoiced gaps (`uv == 0`, >=150ms).
+
+    CRITICAL: Never split while `uv == 1` (even if `phon_ids` predicts `<sil>` during a fading vowel
+    tail), otherwise per-group slope/lift transforms create huge single-frame F0 cliffs mid-vowel!
+    """
     n = len(uv)
-    v = uv > 0.5
-    if phon_ids is not None:
-        gap = (~v) | (phon_ids == SIL_ID) | (phon_ids == BREATH_ID)
-    else:
-        gap = ~v
+    gap = uv <= 0.5
 
     groups: list[tuple[int, int]] = []
     cur_s = 0
@@ -170,6 +170,7 @@ def transform_f0_simple(
     mora_hl_step_st: float = 3.8,
     mora_decl_st_s: float = -2.0,
     hybrid_mora_weight: float = 0.55,
+    preserve_cf0: bool = True,
     anchor_deltas_st: list[dict[str, float]] | None = None,
 ) -> np.ndarray:
     """Apply a clean, transparent mathematical F0 transform (+ optional manual anchor-point deltas!).
@@ -194,9 +195,11 @@ def transform_f0_simple(
         out = np.where(v, f0_src, 0.0).astype(np.float32)
     else:
         idx = np.arange(nf)
-        # De-glitch isolated sub-octave drops (e.g., 4-frame creak at 70 Hz) via 5-frame median on voiced log-F0
         lf_raw = np.log(np.maximum(f0_src, 40.0)).astype(np.float64)
         lf_interp = np.interp(idx, idx[v], lf_raw[v])
+        # Extract raw consonant intrinsic micro-F0 perturbation (CF0: ~15-35ms voiced stop dips for /b/, /d/, /g/)!
+        # Adding this back onto macro F0 transforms preserves crisp voiced stops without leaking macro male pitch!
+        cf0_micro = np.clip(lf_interp - gaussian_filter1d(lf_interp, sigma=1.6), -0.25, 0.25)
         if smooth_ms > 0.0:
             sig = max(0.5, (smooth_ms / 1000.0) * SR / BIGVGAN_HOP / 2.355)
             lf_clean = gaussian_filter1d(lf_interp, sigma=sig)
@@ -281,6 +284,17 @@ def transform_f0_simple(
 
         if use_soft_clamp and method != "const_shift":
             hz = _soft_clamp_hz(hz, float(floor_hz), float(ceil_hz))
+        # Preserve consonant CF0 micro-dips when macro curve was smoothed, compressed, or splined!
+        if preserve_cf0 and method not in ("const_shift", "no_method"):
+            # Only add back the portion of cf0_micro that was attenuated by swing_scale / smoothing / splining
+            if method in ("mora_2level_spline", "hybrid_mora"):
+                cf0_gain = 1.0 if method == "mora_2level_spline" else float(np.clip(hybrid_mora_weight + (1.0 - hybrid_mora_weight) * max(0.0, 1.0 - swing_scale), 0.0, 1.0))
+            elif smooth_ms > 0.0:
+                cf0_gain = 1.0
+            else:
+                cf0_gain = max(0.0, 1.0 - float(swing_scale))
+            if cf0_gain > 0.01:
+                hz = hz * np.exp(cf0_gain * cf0_micro)
         out = np.where(v, np.clip(hz, 60.0, 760.0), 0.0).astype(np.float32)
 
     # Apply interactive manual anchor-point deltas (semitone offsets sculpted by user in UI!)
