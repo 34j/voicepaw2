@@ -183,7 +183,7 @@ PIDS+=($!)
 wait_all "${PIDS[@]}"
 
 echo "=== STAGE 0b: Japanese G2P + CTC Aligner + 58k Viterbi Forced Alignment + <breath> Auto-Label ===" | tee -a "$LOG/master.log"
-CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v6 --stage align_phonemes --out-dir "$OUT" --ctc-steps 3000 > "$LOG/align_phonemes.log" 2>&1
+CUDA_VISIBLE_DEVICES=0 $PY -u -m scripts.vast_bench.exp_v6 --stage align_phonemes --out-dir "$OUT" --ctc-steps 1500 > "$LOG/align_phonemes.log" 2>&1
 
 echo "=== STAGE 1a: 4-GPU DDP Speaker-Free 46-Class Phoneme+Breath Frontend (E_phon, 6k steps) ===" | tee -a "$LOG/master.log"
 $TORCHRUN --standalone --nproc_per_node="$NGPUS" --master_port=29601 \

@@ -579,6 +579,112 @@ def _viterbi_ctc_to_dense(
     return dense_mel
 
 
+class _CTCDataset(Dataset):
+    def __init__(self, pairs: list[tuple[dict[str, Any], list[int]]], cdir: Path, n_samples: int) -> None:
+        self.pairs = pairs
+        self.cdir = cdir
+        self.n_samples = n_samples
+
+    def __len__(self) -> int:
+        return self.n_samples
+
+    def __getitem__(self, idx: int) -> tuple[Tensor, list[int]]:
+        for _ in range(8):
+            j, ctc_ids = random.choice(self.pairs)
+            d = torch.load(self.cdir / f"{j['clip_idx']:06d}.pt", weights_only=False)
+            c = d["c"].float()
+            if c.shape[-1] >= len(ctc_ids) * 2 + 1:
+                return c, ctc_ids
+        j, ctc_ids = self.pairs[0]
+        d = torch.load(self.cdir / f"{j['clip_idx']:06d}.pt", weights_only=False)
+        c = d["c"].float()
+        return c, ctc_ids[: max(1, (c.shape[-1] - 1) // 2)]
+
+
+def _ctc_collate(batch: list[tuple[Tensor, list[int]]]) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    c_dim_b = batch[0][0].shape[0]
+    max_t = max(c.shape[-1] for c, _ in batch)
+    c_pad = torch.zeros((len(batch), c_dim_b, max_t), dtype=torch.float32)
+    tgts: list[int] = []
+    in_lens: list[int] = []
+    tgt_lens: list[int] = []
+    for bi, (c, ctc_ids) in enumerate(batch):
+        t_c = c.shape[-1]
+        c_pad[bi, :, :t_c] = c
+        in_lens.append(t_c)
+        tgts.extend(ctc_ids)
+        tgt_lens.append(len(ctc_ids))
+    return c_pad, torch.tensor(tgts, dtype=torch.long), torch.tensor(in_lens, dtype=torch.long), torch.tensor(tgt_lens, dtype=torch.long)
+
+
+class _FlowF0Dataset(Dataset):
+    def __init__(
+        self,
+        clips_dir: Path,
+        align_store: AlignmentStore,
+        fem_by_spk: dict[str, list[dict[str, Any]]],
+        fem_spks: list[str],
+        target_spks: list[str],
+        f0_stats: dict[str, Any],
+        *,
+        c_dim: int,
+        seg: int,
+        n_samples: int,
+    ) -> None:
+        self.clips_dir = clips_dir
+        self.align_store = align_store
+        self.fem_by_spk = fem_by_spk
+        self.fem_spks = fem_spks
+        self.target_spks = target_spks
+        self.f0_stats = f0_stats
+        self.c_dim = c_dim
+        self.seg = seg
+        self.n_samples = n_samples
+
+    def __len__(self) -> int:
+        return self.n_samples
+
+    def __getitem__(self, idx: int) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        spk = random.choice(self.target_spks) if (self.target_spks and random.random() < 0.55) else random.choice(self.fem_spks)
+        j = random.choice(self.fem_by_spk[spk])
+        d = torch.load(self.clips_dir / f"{j['clip_idx']:06d}.pt", weights_only=False)
+        t_tot = d["mel"].shape[-1]
+        f0_np = d["f0"][0].float().numpy()
+        uv_np = d["uv"][0].float().numpy()
+        lbl_np, _ = self.align_store.get(int(j["clip_idx"]), t_tot)
+        bs_mask = (lbl_np == SIL_ID) | (lbl_np == BREATH_ID)
+        uv_clean = np.where(lbl_np == BREATH_ID, 0.0, uv_np).astype(np.float32)
+
+        st_m = self.f0_stats[spk]
+        lm, ls = float(st_m["log_mean"]), float(st_m["log_std"])
+        v = (f0_np > 40.0) & (uv_clean > 0.5)
+        z_np = np.where(v, np.clip((np.log(np.maximum(f0_np, 1.0)) - lm) / max(ls, 0.08), -3.0, 3.0), 0.0).astype(np.float32)
+        aw_np, ap_np = extract_breath_group_accent(f0_np, uv_clean, bs_mask)
+        c_n = norm_kotoba(d["c"], t_tot)
+
+        seg = self.seg
+        z_gt = torch.zeros((1, seg), dtype=torch.float32)
+        aw = torch.zeros((1, seg), dtype=torch.float32)
+        ap = torch.zeros((1, seg), dtype=torch.float32)
+        uv_o = torch.zeros((1, seg), dtype=torch.float32)
+        c_o = torch.zeros((self.c_dim, seg), dtype=torch.float32)
+        if t_tot >= seg:
+            st = random.randint(0, t_tot - seg)
+            sl = slice(st, st + seg)
+            z_gt[0].copy_(torch.from_numpy(z_np[sl]))
+            aw[0].copy_(torch.from_numpy(aw_np[sl]))
+            ap[0].copy_(torch.from_numpy(ap_np[sl]))
+            uv_o[0].copy_(torch.from_numpy(uv_clean[sl]))
+            c_o.copy_(c_n[:, sl])
+        else:
+            z_gt[0, :t_tot].copy_(torch.from_numpy(z_np))
+            aw[0, :t_tot].copy_(torch.from_numpy(aw_np))
+            ap[0, :t_tot].copy_(torch.from_numpy(ap_np))
+            uv_o[0, :t_tot].copy_(torch.from_numpy(uv_clean))
+            c_o[:, :t_tot].copy_(c_n)
+        return z_gt, aw, ap, uv_o, c_o, torch.tensor(int(j["speaker_id"]), dtype=torch.long)
+
+
 def stage_align_phonemes(
     out_dir: Path,
     *,
@@ -640,47 +746,33 @@ def stage_align_phonemes(
 
         opt = torch.optim.AdamW(aligner.parameters(), lr=8e-4, weight_decay=1e-2, fused=(device.type == "cuda"))
         eff_steps = 25 if dry_run else ctc_steps
-        eff_bsz = 8 if dry_run else 48
+        eff_bsz = 8 if dry_run else 64
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, eff_steps), eta_min=5e-5)
         ctc_loss_fn = nn.CTCLoss(blank=CTC_BLANK_ID, zero_infinity=True)
         use_bf16 = device.type == "cuda"
 
-        logger.info("[align_phonemes] Training CTC Aligner (%d steps, bsz=%d)...", eff_steps, eff_bsz)
+        ctc_ds = _CTCDataset(valid_pairs, clips_dir, (eff_steps + 20) * eff_bsz)
+        ctc_loader = DataLoader(
+            ctc_ds, batch_size=eff_bsz, num_workers=0 if dry_run else 8,
+            collate_fn=_ctc_collate, pin_memory=(device.type == "cuda"),
+            persistent_workers=(not dry_run), prefetch_factor=None if dry_run else 3,
+        )
+        it_ctc = iter(ctc_loader)
+
+        logger.info("[align_phonemes] Training CTC Aligner (%d steps, bsz=%d, workers=%d)...", eff_steps, eff_bsz, 0 if dry_run else 8)
         t0 = time.perf_counter()
         aligner.train()
         for step in range(1, eff_steps + 1):
-            batch_items = [random.choice(valid_pairs) for _ in range(eff_bsz)]
-            cs: list[Tensor] = []
-            tgts: list[int] = []
-            in_lens: list[int] = []
-            tgt_lens: list[int] = []
-            max_t = 0
-            for j, ctc_ids in batch_items:
-                d = torch.load(clips_dir / f"{j['clip_idx']:06d}.pt", weights_only=False)
-                c = d["c"].float()  # (D, T_50)
-                t_c = c.shape[-1]
-                if t_c < len(ctc_ids) * 2 + 1:
-                    continue
-                cs.append(c)
-                in_lens.append(t_c)
-                tgts.extend(ctc_ids)
-                tgt_lens.append(len(ctc_ids))
-                if t_c > max_t:
-                    max_t = t_c
-            if not cs:
-                continue
-            c_pad = torch.zeros((len(cs), c_dim, max_t), dtype=torch.float32)
-            for bi, c in enumerate(cs):
-                c_pad[bi, :, : c.shape[-1]] = c
-            c_pad = c_pad.to(device)
+            c_pad, tgts_t, in_lens_t, tgt_lens_t = next(it_ctc)
+            c_pad = c_pad.to(device, non_blocking=True)
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 lp = aligner(c_pad)  # (B, T, C)
             loss = ctc_loss_fn(
                 lp.float().transpose(0, 1),
-                torch.tensor(tgts, dtype=torch.long, device=device),
-                torch.tensor(in_lens, dtype=torch.long, device=device),
-                torch.tensor(tgt_lens, dtype=torch.long, device=device),
+                tgts_t.to(device, non_blocking=True),
+                in_lens_t.to(device, non_blocking=True),
+                tgt_lens_t.to(device, non_blocking=True),
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(aligner.parameters(), 2.0)
@@ -719,20 +811,18 @@ def stage_align_phonemes(
         for st in range(0, len(jobs), chunk_sz):
             sub_jobs = jobs[st : st + chunk_sz]
             sub_pids = all_pids[st : st + chunk_sz]
-            cs: list[Tensor] = []
-            mels: list[np.ndarray] = []
-            uvs: list[np.ndarray] = []
-            lens50: list[int] = []
-            max_t = 0
-            for j in sub_jobs:
-                d = torch.load(clips_dir / f"{j['clip_idx']:06d}.pt", weights_only=False)
-                c = d["c"].float()
-                cs.append(c)
-                lens50.append(c.shape[-1])
-                mels.append(d["mel"].float().numpy())
-                uvs.append(d["uv"][0].float().numpy())
-                if c.shape[-1] > max_t:
-                    max_t = c.shape[-1]
+
+            def _load_clip(j_item: dict[str, Any]) -> tuple[Tensor, np.ndarray, np.ndarray]:
+                d = torch.load(clips_dir / f"{j_item['clip_idx']:06d}.pt", weights_only=False)
+                return d["c"].float(), d["mel"].float().numpy(), d["uv"][0].float().numpy()
+
+            with ThreadPoolExecutor(max_workers=min(16, len(sub_jobs))) as ex:
+                loaded = list(ex.map(_load_clip, sub_jobs))
+            cs = [x[0] for x in loaded]
+            mels = [x[1] for x in loaded]
+            uvs = [x[2] for x in loaded]
+            lens50 = [c.shape[-1] for c in cs]
+            max_t = max(lens50)
             c_pad = torch.zeros((len(cs), c_dim, max_t), dtype=torch.float32)
             for bi, c in enumerate(cs):
                 c_pad[bi, :, : c.shape[-1]] = c
@@ -2168,59 +2258,29 @@ def stage_train_flow_f0_v2(
     t0 = time.perf_counter()
     last_save_t = time.monotonic()
 
-    logger.info("[WordAccentFlowF0-v2] Training Speaker-Free Flow-F0 across %d females (steps %d->%d)...", len(fem_spks), start_step + 1, eff_steps)
+    f0_ds = _FlowF0Dataset(
+        clips_dir, align_store, fem_by_spk, fem_spks, target_spks, f0_stats,
+        c_dim=c_dim, seg=eff_seg, n_samples=(max(0, eff_steps - start_step) + 50) * eff_bsz,
+    )
+    f0_loader = DataLoader(
+        f0_ds, batch_size=eff_bsz, num_workers=0 if dry_run else 6,
+        pin_memory=(device.type == "cuda"), persistent_workers=(not dry_run),
+        prefetch_factor=None if dry_run else 3,
+    )
+    it_f0 = iter(f0_loader)
+
+    logger.info("[WordAccentFlowF0-v2] Training Speaker-Free Flow-F0 across %d females (steps %d->%d, workers=%d)...", len(fem_spks), start_step + 1, eff_steps, 0 if dry_run else 6)
 
     for step in range(start_step + 1, eff_steps + 1):
-        z_gt_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
-        aw_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
-        ap_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
-        uv_b = torch.zeros((eff_bsz, 1, eff_seg), dtype=torch.float32)
-        c_b = torch.zeros((eff_bsz, c_dim, eff_seg), dtype=torch.float32)
-        spk_b = torch.zeros((eff_bsz,), dtype=torch.long)
-
-        for bi in range(eff_bsz):
-            spk = random.choice(target_spks) if (target_spks and random.random() < 0.55) else random.choice(fem_spks)
-            j = random.choice(fem_by_spk[spk])
-            d = torch.load(clips_dir / f"{j['clip_idx']:06d}.pt", weights_only=False)
-            t_tot = d["mel"].shape[-1]
-            f0_np = d["f0"][0].float().numpy()
-            uv_np = d["uv"][0].float().numpy()
-            lbl_np, _ = align_store.get(int(j["clip_idx"]), t_tot)
-            bs_mask = (lbl_np == SIL_ID) | (lbl_np == BREATH_ID)
-            # Zero uv on <breath> frames so F0 generator learns silent/unvoiced breaths!
-            uv_clean = np.where(lbl_np == BREATH_ID, 0.0, uv_np).astype(np.float32)
-
-            st_m = f0_stats[spk]
-            lm, ls = float(st_m["log_mean"]), float(st_m["log_std"])
-            v = (f0_np > 40.0) & (uv_clean > 0.5)
-            z_np = np.where(v, np.clip((np.log(np.maximum(f0_np, 1.0)) - lm) / max(ls, 0.08), -3.0, 3.0), 0.0).astype(np.float32)
-            aw_np, ap_np = extract_breath_group_accent(f0_np, uv_clean, bs_mask)
-            c_n = norm_kotoba(d["c"], t_tot)
-
-            if t_tot >= eff_seg:
-                st = random.randint(0, t_tot - eff_seg)
-                sl = slice(st, st + eff_seg)
-                z_gt_b[bi, 0].copy_(torch.from_numpy(z_np[sl]))
-                aw_b[bi, 0].copy_(torch.from_numpy(aw_np[sl]))
-                ap_b[bi, 0].copy_(torch.from_numpy(ap_np[sl]))
-                uv_b[bi, 0].copy_(torch.from_numpy(uv_clean[sl]))
-                c_b[bi].copy_(c_n[:, sl])
-            else:
-                z_gt_b[bi, 0, :t_tot].copy_(torch.from_numpy(z_np))
-                aw_b[bi, 0, :t_tot].copy_(torch.from_numpy(aw_np))
-                ap_b[bi, 0, :t_tot].copy_(torch.from_numpy(ap_np))
-                uv_b[bi, 0, :t_tot].copy_(torch.from_numpy(uv_clean))
-                c_b[bi, :, :t_tot].copy_(c_n)
-            spk_b[bi] = int(j["speaker_id"])
-
-        x1 = z_gt_b.to(device)
-        aw = aw_b.to(device)
-        ap = ap_b.to(device)
-        uv_t = uv_b.to(device)
-        spk_t = spk_b.to(device)
+        z_gt_b, aw_b, ap_b, uv_b, c_b, spk_b = next(it_f0)
+        x1 = z_gt_b.to(device, non_blocking=True)
+        aw = aw_b.to(device, non_blocking=True)
+        ap = ap_b.to(device, non_blocking=True)
+        uv_t = uv_b.to(device, non_blocking=True)
+        spk_t = spk_b.to(device, non_blocking=True)
 
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            p_tilde = ephon.predict_simplex(c_b.to(device), tau=0.5, top_k=4)
+            p_tilde = ephon.predict_simplex(c_b.to(device, non_blocking=True), tau=0.5, top_k=4)
 
         # CFG dropout 15% + independent 20% a_phrase dropout so model relies on BOTH a_word & a_phrase!
         drop = torch.rand(eff_bsz, device=device) < 0.15
