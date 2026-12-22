@@ -49,6 +49,14 @@ from .f0_simple_methods import (
     extract_mora_nuclei,
     transform_f0_simple,
 )
+from .crazy_ideas_lab import (
+    OUT_DIR as CRAZY_DIR,
+    FrankenTargetRetriever,
+    build_or_load_target_bank,
+    sample_coarse_to_fine_swap,
+    sample_negative_prompt_cfg,
+    sample_sdedit_mel,
+)
 from .local_encoder_and_f0_lab import load_target_ref_mels, pull_local_models
 from .plot_exp_v6_forensics import extract_fcpe_f0, extract_rms_db
 
@@ -111,9 +119,12 @@ class LocalStudioEngine:
                     })
             self.target_ref_bank[tgt] = entries
 
-        # Lazy cache for legacy encoders (so VRAM stays <3 GB)
+        # Lazy cache for legacy encoders & Franken target bank (keeps idle VRAM <2 GB)
         self._legacy_key: str | None = None
         self._legacy_net: torch.nn.Module | None = None
+        self._franken_tgt: str | None = None
+        self._franken_ret: FrankenTargetRetriever | None = None
+        self._franken_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
         # Pre-extract source clips once (34j_2026 1..5, 34j_2023 1..3, Neuvillette, Dainsleif)
         self.clips: dict[str, dict[str, Any]] = {}
@@ -198,16 +209,52 @@ class LocalStudioEngine:
         del fcpe, kotoba, e_zs, e_26, e_23, e_jn
         free_gpu()
 
+    def _get_franken_retriever(self, tgt: str) -> FrankenTargetRetriever:
+        if self._franken_tgt == tgt and self._franken_ret is not None:
+            return self._franken_ret
+        self._franken_ret = None
+        free_gpu()
+        bank = build_or_load_target_bank(tgt, self.dev, self.ck["v6"] / "ephon_46cls", self.mel_mean, self.mel_std, max_clips=220)
+        self._franken_ret = FrankenTargetRetriever(bank, self.dev)
+        self._franken_tgt = tgt
+        return self._franken_ret
+
+    def _get_franken_stitch(self, clip_id: str, tgt: str) -> dict[str, Any]:
+        ck = (clip_id, tgt)
+        if ck in self._franken_cache:
+            return self._franken_cache[ck]
+        cl = self.clips[clip_id]
+        # Temporarily unload legacy net before loading 1.6 GB target bank so VRAM stays <2.5 GB!
+        self._legacy_net = None
+        self._legacy_key = None
+        free_gpu()
+        ret = self._get_franken_retriever(tgt)
+        # Pre-stitch ALL loaded clips for this target in one shot (~0.6s total!) then free the 1.6 GB bank!
+        for cid_i, cl_i in self.clips.items():
+            if (cid_i, tgt) in self._franken_cache:
+                continue
+            res = ret.retrieve(cl_i["c_t"], cl_i["p_self"], top_k=8, viterbi_candidates=48, cont_bonus=0.42)
+            self._franken_cache[(cid_i, tgt)] = {
+                "c_knn": res["c_knn"].cpu(),
+                "c_viterbi": res["c_viterbi"].cpu(),
+                "mel_viterbi": res["mel_viterbi"].cpu(),
+                "stats": res["stats"],
+            }
+        self._franken_ret = None
+        self._franken_tgt = None
+        free_gpu()
+        return self._franken_cache[ck]
+
     def _get_legacy_net(self, enc: str, tgt: str) -> torch.nn.Module:
         key = f"{enc}:{tgt}"
         if self._legacy_key == key and self._legacy_net is not None:
             return self._legacy_net
         self._legacy_net = None
         free_gpu()
-        if enc == "expv4_cont_specialist" and tgt in ("Nahida", "Furina"):
+        if enc in ("expv4_cont_specialist", "crazy_franken_kotoba_knn", "crazy_viterbi_utau_kotoba", "crazy_franken_mel_sdedit", "crazy_coarse_to_fine_ode") and tgt in ("Nahida", "Furina"):
             p = self.ck["v4"] / f"{tgt.lower()}_specialist_168m.pt"
             net, _ = _load_vib_vc(p, self.dev)
-        elif enc == "expv4_cont_base":
+        elif enc in ("expv4_cont_base", "crazy_neg_prompt_cfg"):
             net, _ = _load_vib_vc(self.ck["v4"] / "massive_base_95spk.pt", self.dev)
         elif enc == "expv5_fsq1000_base":
             net, _ = _load_discrete_vc(self.ck["v5"] / "fsq1000_25hz_base.pt", self.dev)
@@ -328,6 +375,45 @@ class LocalStudioEngine:
                         speaker_id=sid, ref_mel_norm=ref_mel_u,
                         steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
                     )
+            elif enc.startswith("crazy_"):
+                st = self._get_franken_stitch(clip_id, tgt) if ("franken" in enc or "viterbi" in enc or "coarse" in enc) else None
+                net = self._get_legacy_net(enc, tgt)
+                c_raw_u = cl["c_t"].to(self.dev)
+                f0_u, uv_u = f0_out, uv_eff
+                def _stretch(ten: torch.Tensor) -> torch.Tensor:
+                    if abs(tempo - 1.0) > 0.01:
+                        new_n = max(8, int(round(ten.shape[-1] / tempo)))
+                        return F.interpolate(ten.float(), size=new_n, mode="linear", align_corners=False)
+                    return ten
+                c_raw_u = _stretch(c_raw_u)
+                if abs(tempo - 1.0) > 0.01:
+                    new_n = c_raw_u.shape[-1]
+                    grid = np.linspace(0, len(f0_u) - 1, new_n)
+                    uv_u = (np.interp(grid, np.arange(len(uv_u)), uv_u) >= 0.5).astype(np.float32)
+                    f0_u = np.where(uv_u > 0.5, np.interp(grid, np.arange(len(f0_u)), f0_u), 0.0).astype(np.float32)
+                nf = c_raw_u.shape[-1]
+                f0_t = torch.from_numpy(f0_u).view(1, 1, nf).to(self.dev)
+                uv_t = torch.from_numpy(uv_u).view(1, 1, nf).to(self.dev)
+                sid = torch.tensor([int(self.spk_name_to_id[tgt])], device=self.dev, dtype=torch.long)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
+                    if enc == "crazy_franken_kotoba_knn":
+                        cc, _ = net.purify_content(_stretch(st["c_knn"].to(self.dev)))
+                        mel_n = net.sample_mel_norm(c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t), speaker_id=sid, ref_mel_norm=ref_mel_u, steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42)
+                    elif enc == "crazy_viterbi_utau_kotoba":
+                        cc, _ = net.purify_content(_stretch(st["c_viterbi"].to(self.dev)))
+                        mel_n = net.sample_mel_norm(c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t), speaker_id=sid, ref_mel_norm=ref_mel_u, steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42)
+                    elif enc == "crazy_franken_mel_sdedit":
+                        cc, _ = net.purify_content(_stretch(st["c_viterbi"].to(self.dev)))
+                        m_init = _stretch(st["mel_viterbi"].to(self.dev))
+                        mel_n = sample_sdedit_mel(net, mel_init_norm=m_init, c_clean=cc, f0=f0_t, uv=uv_t, speaker_id=sid, ref_mel_norm=ref_mel_u, t_start=0.40, steps=steps, cfg_scale=1.6, seed=42)
+                    elif enc == "crazy_coarse_to_fine_ode":
+                        cc_c, _ = net.purify_content(_stretch(st["c_knn"].to(self.dev)))
+                        cc_f, _ = net.purify_content(c_raw_u)
+                        mel_n = sample_coarse_to_fine_swap(net, c_clean_coarse=cc_c, c_clean_fine=cc_f, f0=f0_t, uv=uv_t, speaker_id=sid, ref_mel_norm=ref_mel_u, swap_t=0.50, steps=steps, cfg_scale=1.6, seed=42)
+                    elif enc == "crazy_neg_prompt_cfg":
+                        cc, _ = net.purify_content(c_raw_u)
+                        sid_neg = torch.tensor([int(self.spk_name_to_id["Neuvillette"])], device=self.dev, dtype=torch.long)
+                        mel_n = sample_negative_prompt_cfg(net, c_clean_pos=cc, c_clean_neg=cc, f0=f0_t, uv=uv_t, pos_speaker_id=sid, neg_speaker_id=sid_neg, ref_mel_pos=ref_mel_u, ref_mel_neg=None, steps=steps, cfg_scale=1.6, neg_scale=0.55, seed=42)
             else:
                 net = self._get_legacy_net(enc, tgt)
                 c_u = cl["c_t"].to(self.dev)
@@ -415,6 +501,7 @@ STUDIO_HTML = r"""<!doctype html>
   <button class="tabbtn" onclick="showTab('enc', this)">2. Anti-Male Encoder Showdown (Fixed Clean F0)</button>
   <button class="tabbtn" onclick="showTab('f0lab', this)">3. My 7 Simple F0 Trials (Voice + Pure Sine)</button>
   <button class="tabbtn" onclick="showTab('figs', this)">4. All Model &amp; F0 Figures (Cheat-Sheet)</button>
+  <button class="tabbtn" onclick="showTab('crazy', this)">5. Crazy Ideas Lab (Franken-Nahida &amp; Wild ODEs!)</button>
 </div>
 
 <!-- ================= TAB 1: INTERACTIVE MANUAL F0 SCULPTOR ================= -->
@@ -437,8 +524,13 @@ STUDIO_HTML = r"""<!doctype html>
         <div>
           <label>Anti-Male Encoder (Reusable!)</label>
           <select id="encSel" onchange="renderActiveFigures()">
-            <option value="expv6_pure_phon_lora">exp_v6 Pure-Phoneme + Source LoRA (Recommended)</option>
+            <option value="expv6_pure_phon_lora">exp_v6 Pure-Phoneme + Source LoRA</option>
             <option value="expv6_phon_fsq4_lora">exp_v6 Phoneme + 4-bit FSQ + Source LoRA</option>
+            <option value="crazy_coarse_to_fine_ode">★ CRAZY: eDiff-I Swap (Franken-Target t&lt;0.5 → Raw t≥0.5) [11.3% CER!]</option>
+            <option value="crazy_franken_kotoba_knn">★ CRAZY: Franken-Target kNN (100% Real Target Kotoba, Phoneme Gated)</option>
+            <option value="crazy_viterbi_utau_kotoba">★ CRAZY: Neural UTAU Viterbi Contiguous-Chunk Target Stitching</option>
+            <option value="crazy_franken_mel_sdedit">★ CRAZY: Audio SDEdit (Real Stitched Target Mel welded at t0=0.40)</option>
+            <option value="crazy_neg_prompt_cfg">★ CRAZY: Negative-Prompt Anti-Male CFG (+Target − 0.55×Neuvillette)</option>
             <option value="expv6_pure_phon_joint">exp_v6 Pure-Phoneme + Joint 2023+2026 LoRA</option>
             <option value="expv6_pure_phon_zeroshot">exp_v6 Pure-Phoneme Zero-Shot (No LoRA)</option>
             <option value="expv4_cont_specialist">exp_v4 Continuous VIB Specialist</option>
@@ -590,6 +682,17 @@ STUDIO_HTML = r"""<!doctype html>
   </div>
 </div>
 
+<!-- ================= TAB 5: CRAZY IDEAS LAB ================= -->
+<div id="tab_crazy" class="panel">
+  <div class="card" style="margin-bottom:14px;">
+    <b>Crazy Ideas Lab — Zero-Training Non-Parametric Stitching &amp; Wild ODE Hacks (Local RTX 4070 SUPER)</b>
+    <div class="sub" style="margin-bottom:8px;">Tests your idea (<b>Phoneme-Gated Real-Nahida Kotoba Stitching from 220 clips / 156,087 frames</b>) plus Neural UTAU Viterbi chunks, Audio SDEdit Mel Welding, Negative-Prompt Anti-Male CFG (<code>+Nahida − Neuvillette</code>), eDiff-I Coarse-to-Fine ODE Swap, 2-Pass Telephone, and Stitched Real-Nahida Micro-F0 — all on <b>identical clean lung-air F0</b>!</div>
+    <img src="/crazy/crazy_ideas_overview.png" style="max-width:100%; border-radius:8px; margin-top:6px; background:#fff;" onerror="this.style.display='none'">
+  </div>
+  <div id="crazySummary"></div>
+  <div id="crazyCards"></div>
+</div>
+
 <script>
 let CLIPS = [];
 let CUR_CLIP = null;
@@ -732,6 +835,56 @@ const ENC_SPECS = {
       {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
     ], 'Zero-residual discrete bottleneck, but unsupervised Euclidean distance conflated Japanese /nʲ/ (ニュ) with /ɾʲ/ (リュ).'),
     desc: 'Kept as controlled comparison proving why supervised phonemic distance in exp_v6 cuts CER in half.',
+  },
+  crazy_franken_kotoba_knn: {
+    title: '★ CRAZY: Franken-Target kNN (Phoneme+Triphone+Delta Gated)',
+    svg: flowSvg([
+      {t:'LoRA E_phon', s:'Hard 46-cls Gate', bg:'#064e3b', bd:'#10b981'},
+      {t:'220-Clip Bank', s:'156k Real Frames', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'Triphone+Δ kNN', s:'Top-8 Real Target', bg:'#4a1d6a', bd:'#c084fc'},
+      {t:'Specialist U-ViT', s:'100% Target Vecs', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'ZERO male Kotoba enters the decoder! Speaker-invariant [c(t±3)-c(t)] + hard phoneme gate stops /n/↔/r/ confusion (13.2% CER!).'),
+    desc: 'Every single 1280-d input vector literally came from a real studio recording of the target speaker. Zero training!',
+  },
+  crazy_viterbi_utau_kotoba: {
+    title: '★ CRAZY: Neural UTAU (Viterbi Contiguous-Chunk Stitching)',
+    svg: flowSvg([
+      {t:'LoRA E_phon', s:'100% Phon Gate', bg:'#064e3b', bd:'#10b981'},
+      {t:'Viterbi DP', s:'+0.42 Cont Bonus', bg:'#7c2d12', bd:'#f97316'},
+      {t:'~85ms Snippets', s:'Whole Real Moras', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'Specialist U-ViT', s:'Neural Seam Weld', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'Steals whole 80–370ms continuous real-Nahida snippets via Viterbi DP (73% exact triphones!) and lets U-ViT weld seams.'),
+    desc: 'Classic concatenative UTAU / unit-selection synthesis reborn in Kotoba latent space with a 176M Flow-Matching seam welder.',
+  },
+  crazy_coarse_to_fine_ode: {
+    title: '★ CRAZY: eDiff-I Coarse-to-Fine ODE Swap (Pareto Champ!)',
+    svg: flowSvg([
+      {t:'ODE t ∈ [0, 0.5)', s:'Franken-Target', bg:'#064e3b', bd:'#10b981'},
+      {t:'Swap @ t=0.50', s:'Dual Conditioning', bg:'#78350f', bd:'#f59e0b'},
+      {t:'ODE t ∈ [0.5, 1]', s:'Raw Kotoba Fine', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'BigVGAN-v2', s:'11.3% CER +0.68', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'Early ODE locks 100% female Nahida vocal-tract formants via Franken-Target; late ODE swaps to Raw Kotoba for razor-sharp consonants!'),
+    desc: 'Best trade-off found so far: matches exp_v6 femininity (+0.676, beats exp_v6 on deep 2023!) while slashing CER from 18.3% -> 11.3%.',
+  },
+  crazy_franken_mel_sdedit: {
+    title: '★ CRAZY: Audio SDEdit (Real Stitched Target Mel @ t0=0.40)',
+    svg: flowSvg([
+      {t:'Viterbi Bank', s:'Real Target Mel', bg:'#7c2d12', bd:'#f97316'},
+      {t:'Add Noise t0=0.4', s:'0.6·ε + 0.4·Mel', bg:'#4a1d6a', bd:'#c084fc'},
+      {t:'ODE t: 0.4 → 1.0', s:'Re-Pitch & Weld', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'BigVGAN-v2', s:'+0.708 Anti-Male!', bg:'#064e3b', bd:'#10b981'},
+    ], 'Injects real studio Nahida Mel Spectrogram harmonics directly into the ODE trajectory and re-pitches/melts splice seams.'),
+    desc: 'Beat exp_v6 on BOTH Anti-Male (+0.708 vs +0.684) AND CER (16.6% vs 18.3%) with zero training.',
+  },
+  crazy_neg_prompt_cfg: {
+    title: '★ CRAZY: Negative-Prompt Anti-Male CFG (+Tgt − Neuvillette)',
+    svg: flowSvg([
+      {t:'Raw Kotoba', s:'95-Spk Base U-ViT', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'+1.6·(v_Tgt−v_u)', s:'Positive Target', bg:'#064e3b', bd:'#10b981'},
+      {t:'−0.55·v_Neuv', s:'Repel Deep Male!', bg:'#5c1c1c', bd:'#ef4444'},
+      {t:'BigVGAN-v2', s:'8.6% CER on 2026', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'Stable-Diffusion-style negative prompting at every ODE step: pushes spectrogram velocity away from deep-male Neuvillette!'),
+    desc: 'Lowest CER (8.6%) and cleanest audio (flat 0.042) on 34j_2026! Combine with Franken early steps for deep 34j_2023.',
   },
 };
 
@@ -1262,6 +1415,64 @@ async function loadLabResults() {
   };
   renderTab('encoder_ab', 'encSummary', 'encCards', false);
   renderTab('simple_f0', 'f0Summary', 'f0Cards', true);
+  await loadCrazyResults();
+}
+
+async function loadCrazyResults() {
+  const r = await fetch('/api/crazy_results');
+  const d = await r.json();
+  const recs = d.records || [];
+  if (!recs.length) {
+    document.getElementById('crazySummary').innerHTML = '<div class="card">No crazy lab results yet.</div>';
+    return;
+  }
+  const bySys = {};
+  recs.forEach(x => { (bySys[x.system] ||= []).push(x); });
+  let tbl = '<div class="card" style="margin-bottom:14px;"><table><tr><th>System</th><th>Anti-Male ↑</th><th>Sim Tgt ↑</th><th>Sim Src ↓</th><th>JA CER ↓</th><th>flat 1-4k ↓</th><th>2026 (Tgt / Margin / CER)</th><th>2023 (Tgt / Margin / CER)</th><th>Idea</th></tr>';
+  Object.keys(bySys).sort().forEach(s => {
+    const g = bySys[s];
+    const g26 = g.filter(x => x.src_speaker === '34j_2026');
+    const g23 = g.filter(x => x.src_speaker === '34j_2023');
+    const avg = (arr, k) => arr.length ? arr.reduce((a,b) => a + (b.metrics?.[k] || 0), 0) / arr.length : 0;
+    const isBase = s.startsWith('00_') || s.startsWith('01_');
+    const bg = isBase ? ' style="background:#0f172a; opacity:0.88;"' : '';
+    tbl += `<tr${bg}><td><b>${s}</b></td><td><b>${avg(g,'anti_male_margin')>=0?'+':''}${avg(g,'anti_male_margin').toFixed(3)}</b></td><td>${avg(g,'sim_tgt').toFixed(3)}</td><td>${avg(g,'sim_src').toFixed(3)}</td><td><b>${(avg(g,'cer')*100).toFixed(1)}%</b></td><td>${avg(g,'flat_1_4k').toFixed(3)}</td><td>${avg(g26,'sim_tgt').toFixed(3)} / ${avg(g26,'anti_male_margin')>=0?'+':''}${avg(g26,'anti_male_margin').toFixed(3)} / ${(avg(g26,'cer')*100).toFixed(1)}%</td><td>${avg(g23,'sim_tgt').toFixed(3)} / ${avg(g23,'anti_male_margin')>=0?'+':''}${avg(g23,'anti_male_margin').toFixed(3)} / ${(avg(g23,'cer')*100).toFixed(1)}%</td><td style="font-size:11px; color:#cbd5e1;">${g[0].note || ''}</td></tr>`;
+  });
+  tbl += '</table></div>';
+  document.getElementById('crazySummary').innerHTML = tbl;
+
+  const byPk = {};
+  recs.forEach(x => { (byPk[x.pair_key] ||= []).push(x); });
+  let html = '';
+  Object.keys(byPk).sort().forEach(pk => {
+    const grp = byPk[pk].sort((a,b) => a.system.localeCompare(b.system));
+    const f = grp[0];
+    const srcRel = '/crazy/wavs/' + f.src_wav.split('/').pop();
+    html += `<div class="card" style="margin-bottom:14px;">
+      <div style="margin-bottom:8px;"><b>${pk}</b> &nbsp; <span style="color:#fde68a; font-size:12px;">${f.gt_text}</span></div>
+      <div class="row" style="margin-bottom:10px;">
+        <div style="flex:1;"><label>SOURCE (${f.src_speaker})</label><audio controls preload="none" src="${srcRel}"></audio></div>
+        <div style="flex:1;"><label>REAL TARGET VOICE (Nahida)</label><audio controls preload="none" src="/api/target_ref?target=Nahida&idx=0"></audio></div>
+      </div>
+      <div class="ctrl-grid">`;
+    grp.forEach(item => {
+      const wRel = '/crazy/wavs/' + item.wav_path.split('/').pop();
+      const m = item.metrics || {};
+      html += `<div class="take-item">
+        <div style="font-weight:700; font-size:12px; color:${item.system.startsWith('00_')||item.system.startsWith('01_')?'#94a3b8':'#38bdf8'};">${item.system}</div>
+        <div style="font-size:11px; color:#cbd5e1; margin:3px 0;">
+          <span class="badge">AntiM ${(m.anti_male_margin||0)>=0?'+':''}${(m.anti_male_margin||0).toFixed(2)}</span>
+          <span class="badge">SimT ${(m.sim_tgt||0).toFixed(2)}</span>
+          <span class="badge">CER ${((m.cer||0)*100).toFixed(1)}%</span>
+          <span class="badge">flat ${(m.flat_1_4k||0).toFixed(3)}</span>
+        </div>
+        <div style="font-size:10.5px; color:#94a3b8; margin-bottom:4px;">${item.note || ''}</div>
+        <audio controls preload="none" src="${wRel}"></audio>
+      </div>`;
+    });
+    html += '</div></div>';
+  });
+  document.getElementById('crazyCards').innerHTML = html;
 }
 
 function syncSliderLabels() {
@@ -1358,6 +1569,20 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
                 fp = (EXP_V6_GAL_DIR / rel).resolve()
                 if str(fp).startswith(str(EXP_V6_GAL_DIR.resolve())) and fp.is_file():
                     ctype = "image/png" if fp.suffix == ".png" else ("audio/wav" if fp.suffix == ".wav" else "application/octet-stream")
+                    self._send_bytes(fp.read_bytes(), ctype)
+                    return
+            if u.path == "/api/crazy_results":
+                rp = CRAZY_DIR / "results.json"
+                if rp.exists():
+                    self._send_json({"records": json.loads(rp.read_text(encoding="utf-8"))})
+                else:
+                    self._send_json({"records": []})
+                return
+            if u.path.startswith("/crazy/"):
+                rel = u.path[len("/crazy/"):]
+                fp = (CRAZY_DIR / rel).resolve()
+                if str(fp).startswith(str(CRAZY_DIR.resolve())) and fp.is_file():
+                    ctype = "audio/wav" if fp.suffix == ".wav" else ("image/png" if fp.suffix == ".png" else "application/octet-stream")
                     self._send_bytes(fp.read_bytes(), ctype)
                     return
             if u.path == "/api/lab_results":

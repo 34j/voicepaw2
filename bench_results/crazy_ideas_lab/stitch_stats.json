@@ -1,0 +1,42 @@
+{
+  "34j_2026_utt01": {
+    "phon_exact_pct": 100.0,
+    "triphone_exact_pct": 72.7,
+    "num_chunks": 89,
+    "mean_chunk_frames": 8.89,
+    "mean_chunk_ms": 94.8,
+    "max_chunk_frames": 35,
+    "unique_nahida_clips": 59,
+    "retrieve_ms": 290.7
+  },
+  "34j_2026_utt02": {
+    "phon_exact_pct": 98.8,
+    "triphone_exact_pct": 59.2,
+    "num_chunks": 101,
+    "mean_chunk_frames": 7.33,
+    "mean_chunk_ms": 78.2,
+    "max_chunk_frames": 28,
+    "unique_nahida_clips": 66,
+    "retrieve_ms": 93.6
+  },
+  "34j_2023_utt01": {
+    "phon_exact_pct": 100.0,
+    "triphone_exact_pct": 74.8,
+    "num_chunks": 74,
+    "mean_chunk_frames": 8.22,
+    "mean_chunk_ms": 87.6,
+    "max_chunk_frames": 30,
+    "unique_nahida_clips": 49,
+    "retrieve_ms": 68.9
+  },
+  "34j_2023_utt02": {
+    "phon_exact_pct": 98.6,
+    "triphone_exact_pct": 46.4,
+    "num_chunks": 97,
+    "mean_chunk_frames": 7.11,
+    "mean_chunk_ms": 75.9,
+    "max_chunk_frames": 18,
+    "unique_nahida_clips": 70,
+    "retrieve_ms": 76.0
+  }
+}
