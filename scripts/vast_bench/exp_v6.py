@@ -184,12 +184,12 @@ def _json_safe(obj: Any) -> Any:
         return obj.detach().cpu().tolist()
     if isinstance(obj, np.ndarray):
         return obj.tolist()
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
     if isinstance(obj, (np.floating, float)):
         return float(obj)
     if isinstance(obj, (np.integer, int)):
         return int(obj)
-    if isinstance(obj, (np.bool_, bool)):
-        return bool(obj)
     return obj
 
 
@@ -310,7 +310,17 @@ def load_safe_optim(opt: torch.optim.Optimizer, base_path: Path) -> bool:
             else:
                 d[sk] = sv
         restored_state[pid] = d
-    opt.load_state_dict({"state": restored_state, "param_groups": meta.get("param_groups", [])})
+    bool_keys = ("amsgrad", "maximize", "foreach", "capturable", "differentiable", "fused", "decoupled_weight_decay")
+    clean_groups: list[dict[str, Any]] = []
+    for g in meta.get("param_groups", []):
+        ng = dict(g)
+        for bk in bool_keys:
+            if bk in ng and ng[bk] is not None:
+                ng[bk] = bool(ng[bk])
+        if "betas" in ng and isinstance(ng["betas"], list):
+            ng["betas"] = tuple(float(x) for x in ng["betas"])
+        clean_groups.append(ng)
+    opt.load_state_dict({"state": restored_state, "param_groups": clean_groups})
     return True
 
 
