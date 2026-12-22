@@ -1,0 +1,935 @@
+"""Interactive Local CUDA F0 Sculptor & Anti-Male Encoder Studio (port 8772).
+
+Runs on local RTX 4070 SUPER inside `nix develop`:
+  - Tab 1: Interactive Manual F0 Sculptor (live sliders + click/drag pitch anchor curve +
+           instant Pure Sine F0 audio + <1s GPU voice synthesis + saved manual takes!)
+  - Tab 2: Controlled Anti-Male Encoder Showdown (Fixed Clean F0 — ZERO broken pitch generator)
+  - Tab 3: 7 Simple Mathematical F0 Method Trials (Voice + Pure Sine F0 + F0 curve plot)
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import math
+import threading
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn.functional as F
+import torchfcpe
+from huggingface_hub import snapshot_download
+
+from voicepaw2.vocoder import BIGVGAN_HOP, BigVGANMelSpectrogram, BigVGANv2Vocoder
+
+from .analyze_speaking_style_and_pitch import synthesize_f0_sine
+from .common import DEFAULT_HF_REPO, SR, free_gpu, hf_token, resample_audio
+from .exp_v3 import norm_kotoba
+from .exp_v4 import BatchedKotobaExtractor, _load_vib_vc
+from .exp_v5 import _load_discrete_vc, preprocess_user_wav
+from .exp_v6 import (
+    BREATH_ID,
+    PHONEME_VOCAB,
+    load_ephon_with_optional_lora,
+    load_phon_vc,
+    mute_breath_in_simplex,
+)
+from .f0_simple_methods import (
+    SIMPLE_F0_PRESETS,
+    TARGET_F0_DEFAULTS,
+    extract_mora_nuclei,
+    transform_f0_simple,
+)
+from .local_encoder_and_f0_lab import load_target_ref_mels, pull_local_models
+from .plot_exp_v6_forensics import extract_fcpe_f0
+
+LAB_DIR = Path("/home/z/voicepaw2/bench_results/exp_v6_local_lab")
+SAVED_TAKES_DIR = LAB_DIR / "manual_takes"
+
+
+def wav_to_bytes(wav: np.ndarray, sr: int = SR) -> bytes:
+    buf = io.BytesIO()
+    sf.write(buf, np.clip(wav, -0.99, 0.99).astype(np.float32), sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+class LocalStudioEngine:
+    """Thread-safe GPU synthesis engine keeping ~1.6 GB VRAM resident on RTX 4070 SUPER."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"[Studio] Initializing on {self.dev} ({torch.cuda.get_device_name(0) if self.dev.type == 'cuda' else 'CPU'})...", flush=True)
+        self.ck = pull_local_models()
+        self.mel_ext = BigVGANMelSpectrogram().to(self.dev).eval()
+        self.vocoder = BigVGANv2Vocoder(use_pretrained=True).to(self.dev).eval()
+        self.phon_net, self.phon_meta, phon_extra = load_phon_vc(self.ck["v6"] / "phon_fsq4_base", self.dev)
+        self.mel_mean = phon_extra["mel_mean"].float().to(self.dev)
+        self.mel_std = phon_extra["mel_std"].float().to(self.dev)
+        self.spk_name_to_id: dict[str, int] = self.phon_meta["spk_name_to_id"]
+        self.ref_mel, _, self.ref_single_wav = load_target_ref_mels(self.mel_ext, self.mel_mean, self.mel_std, self.dev)
+
+        # Lazy cache for legacy encoders (so VRAM stays <3 GB)
+        self._legacy_key: str | None = None
+        self._legacy_net: torch.nn.Module | None = None
+
+        # Pre-extract source clips once (34j_2026 1..5, 34j_2023 1..3, Neuvillette, Dainsleif)
+        self.clips: dict[str, dict[str, Any]] = {}
+        self._prepare_clips()
+        SAVED_TAKES_DIR.mkdir(parents=True, exist_ok=True)
+        print(f"[Studio] Ready! {len(self.clips)} source clips pre-extracted on GPU.", flush=True)
+
+    def _prepare_clips(self) -> None:
+        tok = hf_token()
+        fcpe = torchfcpe.spawn_bundled_infer_model(device=str(self.dev))
+        kotoba = BatchedKotobaExtractor(device=self.dev)
+        e_zs, _ = load_ephon_with_optional_lora(self.ck["v6"] / "ephon_46cls", self.dev, None)
+        e_26, _ = load_ephon_with_optional_lora(self.ck["v6"] / "ephon_46cls", self.dev, self.ck["v6"] / "lora_34j_2026")
+        e_23, _ = load_ephon_with_optional_lora(self.ck["v6"] / "ephon_46cls", self.dev, self.ck["v6"] / "lora_34j_2023")
+        e_jn, _ = load_ephon_with_optional_lora(self.ck["v6"] / "ephon_46cls", self.dev, self.ck["v6"] / "lora_34j_joint")
+
+        prompts: dict[int, str] = {}
+        for idx, ln in enumerate(Path("/home/z/voicepaw2/data/jvs_parallel100_prompts.txt").read_text(encoding="utf-8").splitlines(), start=1):
+            prompts[idx] = ln.split(":", 1)[1].strip() if ":" in ln else ln.strip()
+
+        u26_dir = Path("/home/z/voicepaw2/data/jvs_34j_2026")
+        dl23 = Path(snapshot_download("437aewuh/jvs-34j-2023", repo_type="dataset", allow_patterns=["1.wav", "2.wav", "3.wav"], token=tok))
+
+        plan: list[tuple[str, str, Path, str, Any, bool]] = []
+        for u in (1, 2, 3, 4, 5):
+            if (u26_dir / f"{u}.wav").exists():
+                plan.append((f"34j_2026_utt{u:02d}", f"34j_2026 (Womanly) — utt{u:02d}", u26_dir / f"{u}.wav", prompts.get(u, ""), e_26, True))
+        for u in (1, 2, 3):
+            if (dl23 / f"{u}.wav").exists():
+                plan.append((f"34j_2023_utt{u:02d}", f"34j_2023 (Low Voice) — utt{u:02d}", dl23 / f"{u}.wav", prompts.get(u, ""), e_23, True))
+        for spk in ("Neuvillette", "Dainsleif"):
+            sdir = Path("/home/z/voicepaw2/data/bench_local/wavs") / spk
+            if sdir.exists():
+                ws = sorted(sdir.glob("*.wav"))
+                if ws:
+                    plan.append((f"genshin_{spk.lower()}", f"Genshin {spk} (Deep Male)", ws[0], f"Genshin {spk} sample", e_zs, False))
+
+        for cid, label, wp, txt, e_self, is_user in plan:
+            wr, sr_r = sf.read(wp, dtype="float32")
+            if is_user:
+                w = preprocess_user_wav(wr, sr_r)
+            else:
+                if wr.ndim > 1:
+                    wr = wr.mean(axis=1)
+                w = resample_audio(wr, sr_r, SR) if sr_r != SR else wr.astype(np.float32)
+            nf = max(4, len(w) // BIGVGAN_HOP)
+            c_raw = kotoba.extract_batch([w], batch_size=1)[0]
+            c_t = norm_kotoba(c_raw, nf).unsqueeze(0).to(self.dev)
+            with torch.no_grad():
+                f0 = extract_fcpe_f0(fcpe, w, nf, self.dev)
+                uv = (f0 > 45.0).astype(np.float32)
+                p_zs = e_zs.predict_simplex(c_t, tau=0.5, top_k=4).cpu()
+                p_self = e_self.predict_simplex(c_t, tau=0.5, top_k=4).cpu()
+                p_jn = e_jn.predict_simplex(c_t, tau=0.5, top_k=4).cpu() if is_user else p_zs
+
+            ids = p_self[0].argmax(dim=0).numpy()
+            morae = extract_mora_nuclei(f0, uv, ids)
+            # Compact phoneme runs for canvas ribbon
+            runs = []
+            i = 0
+            while i < nf:
+                j = i
+                while j < nf and ids[j] == ids[i]:
+                    j += 1
+                runs.append({
+                    "tok": PHONEME_VOCAB[int(ids[i])],
+                    "t0": round(float(i * BIGVGAN_HOP / SR), 3),
+                    "t1": round(float(j * BIGVGAN_HOP / SR), 3),
+                })
+                i = j
+
+            self.clips[cid] = {
+                "id": cid, "label": label, "text": txt, "wav": w, "nf": nf,
+                "dur_s": round(float(nf * BIGVGAN_HOP / SR), 3),
+                "c_t": c_t.cpu(), "f0": f0, "uv": uv,
+                "p_zs": p_zs, "p_self": p_self, "p_jn": p_jn,
+                "ids": ids, "morae": morae, "runs": runs,
+                "src_med_hz": round(float(np.median(f0[uv > 0.5])) if (uv > 0.5).any() else 130.0, 1),
+            }
+
+        del fcpe, kotoba, e_zs, e_26, e_23, e_jn
+        free_gpu()
+
+    def _get_legacy_net(self, enc: str, tgt: str) -> torch.nn.Module:
+        key = f"{enc}:{tgt}"
+        if self._legacy_key == key and self._legacy_net is not None:
+            return self._legacy_net
+        self._legacy_net = None
+        free_gpu()
+        if enc == "expv4_cont_specialist" and tgt in ("Nahida", "Furina"):
+            p = self.ck["v4"] / f"{tgt.lower()}_specialist_168m.pt"
+            net, _ = _load_vib_vc(p, self.dev)
+        elif enc == "expv4_cont_base":
+            net, _ = _load_vib_vc(self.ck["v4"] / "massive_base_95spk.pt", self.dev)
+        elif enc == "expv5_fsq1000_base":
+            net, _ = _load_discrete_vc(self.ck["v5"] / "fsq1000_25hz_base.pt", self.dev)
+        else:
+            net, _ = _load_vib_vc(self.ck["v4"] / "massive_base_95spk.pt", self.dev)
+        net.eval()
+        self._legacy_key = key
+        self._legacy_net = net
+        return net
+
+    def compute_f0(self, clip_id: str, params: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        cl = self.clips[clip_id]
+        f0_out = transform_f0_simple(
+            cl["f0"], cl["uv"], cl["ids"],
+            method=str(params.get("method", "decl_undo_tail_lift")),
+            target_med_hz=float(params.get("target_med_hz", 276.0)),
+            shift_st=float(params.get("shift_st", 13.0)),
+            swing_scale=float(params.get("swing_scale", 0.70)),
+            decl_undo_st_s=float(params.get("decl_undo_st_s", 3.0)),
+            tail_lift_st=float(params.get("tail_lift_st", 3.0)),
+            tail_ms=float(params.get("tail_ms", 230.0)),
+            smooth_ms=float(params.get("smooth_ms", 18.0)),
+            floor_hz=float(params.get("floor_hz", 200.0)),
+            ceil_hz=float(params.get("ceil_hz", 365.0)),
+            use_soft_clamp=bool(params.get("use_soft_clamp", True)),
+            mora_hl_step_st=float(params.get("mora_hl_step_st", 3.8)),
+            mora_decl_st_s=float(params.get("mora_decl_st_s", -2.0)),
+            hybrid_mora_weight=float(params.get("hybrid_mora_weight", 0.55)),
+            anchor_deltas_st=params.get("anchors"),
+        )
+        uv_eff = np.where(cl["ids"] == BREATH_ID, 0.0, cl["uv"]).astype(np.float32)
+        return f0_out, uv_eff
+
+    def synthesize_sine(self, clip_id: str, params: dict[str, Any]) -> bytes:
+        f0_out, uv_eff = self.compute_f0(clip_id, params)
+        tempo = float(params.get("tempo_scale", 1.0))
+        if abs(tempo - 1.0) > 0.01:
+            new_n = max(8, int(round(len(f0_out) / tempo)))
+            grid = np.linspace(0, len(f0_out) - 1, new_n)
+            f0_out = np.where(np.interp(grid, np.arange(len(uv_eff)), uv_eff) >= 0.5, np.interp(grid, np.arange(len(f0_out)), f0_out), 0.0).astype(np.float32)
+        return wav_to_bytes(synthesize_f0_sine(f0_out))
+
+    def synthesize_voice(self, clip_id: str, params: dict[str, Any]) -> tuple[bytes, float]:
+        cl = self.clips[clip_id]
+        tgt = str(params.get("target", "Nahida"))
+        enc = str(params.get("encoder", "expv6_pure_phon_lora"))
+        mute_br = bool(params.get("mute_breath", False))
+        tempo = float(params.get("tempo_scale", 1.0))
+        steps = int(params.get("steps", 16))
+        f0_out, uv_eff = self.compute_f0(clip_id, params)
+
+        with self.lock:
+            t0 = time.perf_counter()
+            if enc.startswith("expv6_"):
+                p_sel = cl["p_zs"] if "zeroshot" in enc else (cl["p_jn"] if "joint" in enc else cl["p_self"])
+                p_u = p_sel.to(self.dev)
+                if mute_br:
+                    p_u = mute_breath_in_simplex(p_u)
+                c_u = cl["c_t"].to(self.dev) if "fsq4" in enc else None
+                f0_u, uv_u = f0_out, uv_eff
+                if abs(tempo - 1.0) > 0.01:
+                    new_n = max(8, int(round(p_u.shape[-1] / tempo)))
+                    p_u = F.interpolate(p_u.float(), size=new_n, mode="linear", align_corners=False)
+                    if c_u is not None:
+                        c_u = F.interpolate(c_u.float(), size=new_n, mode="linear", align_corners=False)
+                    grid = np.linspace(0, len(f0_u) - 1, new_n)
+                    uv_u = (np.interp(grid, np.arange(len(uv_u)), uv_u) >= 0.5).astype(np.float32)
+                    f0_u = np.where(uv_u > 0.5, np.interp(grid, np.arange(len(f0_u)), f0_u), 0.0).astype(np.float32)
+                nf = p_u.shape[-1]
+                f0_t = torch.from_numpy(f0_u).view(1, 1, nf).to(self.dev)
+                uv_t = torch.from_numpy(uv_u).view(1, 1, nf).to(self.dev)
+                sid = torch.tensor([int(self.spk_name_to_id[tgt])], device=self.dev, dtype=torch.long)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
+                    cc, _ = self.phon_net.encode_phonemes(p_u, c_u)
+                    mel_n = self.phon_net.sample_mel_norm(
+                        c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t),
+                        speaker_id=sid, ref_mel_norm=self.ref_mel[tgt],
+                        steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
+                    )
+            else:
+                net = self._get_legacy_net(enc, tgt)
+                c_u = cl["c_t"].to(self.dev)
+                f0_u, uv_u = f0_out, uv_eff
+                if abs(tempo - 1.0) > 0.01:
+                    new_n = max(8, int(round(c_u.shape[-1] / tempo)))
+                    c_u = F.interpolate(c_u.float(), size=new_n, mode="linear", align_corners=False)
+                    grid = np.linspace(0, len(f0_u) - 1, new_n)
+                    uv_u = (np.interp(grid, np.arange(len(uv_u)), uv_u) >= 0.5).astype(np.float32)
+                    f0_u = np.where(uv_u > 0.5, np.interp(grid, np.arange(len(f0_u)), f0_u), 0.0).astype(np.float32)
+                nf = c_u.shape[-1]
+                f0_t = torch.from_numpy(f0_u).view(1, 1, nf).to(self.dev)
+                uv_t = torch.from_numpy(uv_u).view(1, 1, nf).to(self.dev)
+                sid = torch.tensor([int(self.spk_name_to_id[tgt])], device=self.dev, dtype=torch.long)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
+                    cc, _ = net.purify_content(c_u)
+                    mel_n = net.sample_mel_norm(
+                        c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t),
+                        speaker_id=sid, ref_mel_norm=self.ref_mel[tgt],
+                        steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
+                    )
+
+            mel_hat = mel_n.float() * self.mel_std + self.mel_mean
+            with torch.no_grad():
+                wav = self.vocoder(mel_hat).squeeze().detach().cpu().numpy().astype(np.float32)
+            dt = time.perf_counter() - t0
+            return wav_to_bytes(wav), dt
+
+
+STUDIO_HTML = r"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>voicepaw2 — Interactive Local CUDA F0 Sculptor & Anti-Male Encoder Studio</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --txt:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --ok:#10b981; --warn:#f59e0b; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--txt); margin: 0; padding: 18px 24px; line-height: 1.45; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; flex-wrap: wrap; }
+  .tabbtn { background: var(--card); color: var(--txt); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px; }
+  .tabbtn.active { background: #0284c7; border-color: #38bdf8; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .row { display: flex; gap: 14px; flex-wrap: wrap; align-items: stretch; margin-bottom: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; flex: 1; min-width: 280px; }
+  .ctrl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 10px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  select, input[type=range] { width: 100%; }
+  select { background: #0f172a; color: var(--txt); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  .val { color: var(--accent); font-weight: 700; float: right; }
+  button { background: #0284c7; color: #fff; border: none; border-radius: 8px; padding: 9px 14px; font-weight: 600; font-size: 13px; cursor: pointer; }
+  button:hover { filter: brightness(1.12); }
+  button.sec { background: #334155; }
+  button.ok { background: #059669; }
+  button.warn { background: #d97706; }
+  canvas { width: 100%; height: 340px; background: #0b1120; border: 1px solid var(--border); border-radius: 8px; cursor: crosshair; display: block; }
+  audio { width: 100%; height: 36px; margin-top: 4px; }
+  .status { font-size: 12px; color: #a7f3d0; margin-left: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  th, td { border: 1px solid var(--border); padding: 8px; text-align: left; }
+  th { background: #0f172a; color: var(--accent); }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 700; background: #0f172a; border: 1px solid var(--border); margin-right: 4px; }
+  .take-item { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>voicepaw2 — Interactive Local CUDA F0 Sculptor &amp; Anti-Male Encoder Studio</h1>
+<div class="sub">Running locally on <b>RTX 4070 SUPER (CUDA via flake.nix)</b> · Pure Sine-Wave F0 (~50ms) · Full 176M U-ViT + BigVGAN-v2 (~0.8s)</div>
+
+<div class="tabs">
+  <button class="tabbtn active" onclick="showTab('studio', this)">1. Interactive Manual F0 Sculptor (GPU Live)</button>
+  <button class="tabbtn" onclick="showTab('enc', this)">2. Anti-Male Encoder Showdown (Fixed Clean F0)</button>
+  <button class="tabbtn" onclick="showTab('f0lab', this)">3. My 7 Simple F0 Trials (Voice + Pure Sine)</button>
+</div>
+
+<!-- ================= TAB 1: INTERACTIVE MANUAL F0 SCULPTOR ================= -->
+<div id="tab_studio" class="panel active">
+  <div class="row">
+    <div class="card" style="flex: 2;">
+      <div class="ctrl-grid">
+        <div>
+          <label>Source Clip</label>
+          <select id="clipSel" onchange="loadClip()"></select>
+        </div>
+        <div>
+          <label>Target Voice</label>
+          <select id="tgtSel" onchange="onTargetChange()">
+            <option value="Nahida">Nahida (276 Hz)</option>
+            <option value="Furina">Furina (265 Hz)</option>
+            <option value="Klee">Klee (335 Hz)</option>
+          </select>
+        </div>
+        <div>
+          <label>Anti-Male Encoder (Reusable!)</label>
+          <select id="encSel">
+            <option value="expv6_pure_phon_lora">exp_v6 Pure-Phoneme + Source LoRA (Recommended)</option>
+            <option value="expv6_phon_fsq4_lora">exp_v6 Phoneme + 4-bit FSQ + Source LoRA</option>
+            <option value="expv6_pure_phon_joint">exp_v6 Pure-Phoneme + Joint 2023+2026 LoRA</option>
+            <option value="expv6_pure_phon_zeroshot">exp_v6 Pure-Phoneme Zero-Shot (No LoRA)</option>
+            <option value="expv4_cont_specialist">exp_v4 Continuous VIB Specialist</option>
+            <option value="expv5_fsq1000_base">exp_v5 Hard FSQ-1000 25Hz (Unsupervised)</option>
+          </select>
+        </div>
+        <div>
+          <label>Simple F0 Preset</label>
+          <select id="presetSel" onchange="applyPreset()">
+            <option value="decl_undo_soft">Declination Undo + Tail Lift + Soft Clamp</option>
+            <option value="decl_undo">Declination Undo + Clause-End Lift</option>
+            <option value="compress">Swing Compress 0.65x</option>
+            <option value="const13">Pure +13 st Shift (100% original contour)</option>
+            <option value="meanstd">Log-F0 Median Match (swing 1.0x)</option>
+            <option value="mora2">Pure 2-Level Binary Mora (L/H) Spline</option>
+            <option value="hybrid">Hybrid 55% 2-Level Mora + 1.12x Tempo</option>
+            <option value="raw">No Method (Raw Source F0)</option>
+          </select>
+        </div>
+      </div>
+      <div id="clipText" style="margin-top:10px; font-size:13px; color:#fde68a;"></div>
+    </div>
+
+    <div class="card" style="flex: 1;">
+      <label>Reference Source Audio</label>
+      <audio id="srcAudio" controls></audio>
+      <label style="margin-top:8px;">Real Target Voice Reference (<span id="tgtRefLbl">Nahida</span>)</label>
+      <audio id="tgtAudio" controls></audio>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+      <div><b>Interactive Pitch Canvas</b> <span style="font-size:12px; color:#94a3b8;">(Click to add anchor · Drag orange dots up/down to sculpt F0 in semitones · Right-click dot to remove)</span></div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button class="sec" onclick="autoPlaceAnchors()">Auto-Place Clause Anchors</button>
+        <button class="sec" onclick="clearAnchors()">Reset Anchors</button>
+      </div>
+    </div>
+    <canvas id="f0Canvas" width="1400" height="340"></canvas>
+    <div style="margin-top:12px;" class="ctrl-grid">
+      <div><label>Target Median Hz <span class="val" id="v_med">276</span></label><input id="s_med" type="range" min="180" max="400" step="2" value="276" oninput="updateCurve()"></div>
+      <div><label>Swing Scale <span class="val" id="v_swing">0.70</span></label><input id="s_swing" type="range" min="0.25" max="1.35" step="0.05" value="0.70" oninput="updateCurve()"></div>
+      <div><label>Declination Undo (st/s) <span class="val" id="v_decl">3.2</span></label><input id="s_decl" type="range" min="-2.0" max="6.0" step="0.2" value="3.2" oninput="updateCurve()"></div>
+      <div><label>Clause-End Lift (st) <span class="val" id="v_tail">3.2</span></label><input id="s_tail" type="range" min="-4.0" max="7.0" step="0.2" value="3.2" oninput="updateCurve()"></div>
+      <div><label>Micro-Smooth (ms) <span class="val" id="v_sm">20</span></label><input id="s_sm" type="range" min="0" max="45" step="2" value="20" oninput="updateCurve()"></div>
+      <div><label>Mora L↔H Step (st) <span class="val" id="v_mstep">3.8</span></label><input id="s_mstep" type="range" min="1.0" max="6.5" step="0.2" value="3.8" oninput="updateCurve()"></div>
+      <div><label>Tempo Scale <span class="val" id="v_tempo">1.00</span></label><input id="s_tempo" type="range" min="0.85" max="1.25" step="0.02" value="1.00" oninput="updateCurve()"></div>
+      <div><label>Const Shift (st) <span class="val" id="v_shift">13.0</span></label><input id="s_shift" type="range" min="6.0" max="19.0" step="0.5" value="13.0" oninput="updateCurve()"></div>
+      <div><label>Soft Floor/Ceil &amp; Breath</label>
+        <div style="display:flex; gap:10px; font-size:12px; margin-top:4px;">
+          <label><input id="c_clamp" type="checkbox" checked onchange="updateCurve()"> Soft Clamp</label>
+          <label><input id="c_mute" type="checkbox"> Mute &lt;breath&gt;</label>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:14px;">
+      <button class="warn" onclick="playSine()">🔊 Synthesize Pure Sine F0 (~50ms)</button>
+      <button class="ok" onclick="synthVoice()">✨ Synthesize Converted Voice on GPU (~0.8s)</button>
+      <button class="sec" onclick="saveTake()">💾 Save Manual Snapshot</button>
+      <span id="studioStatus" class="status"></span>
+    </div>
+
+    <div class="row" style="margin-top:12px; margin-bottom:0;">
+      <div style="flex:1;"><label>Live Pure Sine-Wave F0 Preview</label><audio id="sineOut" controls></audio></div>
+      <div style="flex:1;"><label>Live Synthesized Voice Output</label><audio id="voiceOut" controls></audio></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <b>Saved Manual Sculpted Snapshots</b>
+    <div id="savedTakes"></div>
+  </div>
+</div>
+
+<!-- ================= TAB 2: CONTROLLED ENCODER SHOWDOWN ================= -->
+<div id="tab_enc" class="panel">
+  <div class="card" style="margin-bottom:14px;">
+    <b>Controlled Anti-Male Encoder Strategy Comparison (100% IDENTICAL Clean F0 — ZERO Broken Pitch Generator!)</b>
+    <div class="sub" style="margin-bottom:0;">Every encoder receives the exact same clean mathematical F0 (`Declination Undo + Tail Lift + Soft Clamp`) so you can isolate purely how well each encoder erases male timbre while preserving Japanese pronunciation (`ニューイングランド` vs `リューイングランド`).</div>
+  </div>
+  <div id="encSummary"></div>
+  <div id="encCards"></div>
+</div>
+
+<!-- ================= TAB 3: 7 SIMPLE F0 METHOD TRIALS ================= -->
+<div id="tab_f0lab" class="panel">
+  <div class="card" style="margin-bottom:14px;">
+    <b>My 7 Simple Zero-Neural Mathematical F0 Trials (Fixed Encoder: `exp_v6 Pure-Phoneme + Source LoRA`)</b>
+    <img src="/lab/simple_f0_methods_plot.png" style="max-width:100%; border-radius:8px; margin-top:10px; background:#fff;" onerror="this.style.display='none'">
+  </div>
+  <div id="f0Summary"></div>
+  <div id="f0Cards"></div>
+</div>
+
+<script>
+let CLIPS = [];
+let CUR_CLIP = null;
+let CUR_F0 = [];
+let ANCHORS = []; // [{t, delta_st}]
+let DRAG_IDX = -1;
+let CURRENT_METHOD = "decl_undo_tail_lift";
+let TARGET_DEFAULTS = {
+  Nahida: {med:276, floor:200, ceil:370},
+  Furina: {med:265, floor:185, ceil:365},
+  Klee:   {med:335, floor:240, ceil:460},
+};
+
+function showTab(name, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tabbtn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab_' + name).classList.add('active');
+  btn.classList.add('active');
+}
+
+function getParams() {
+  const tgt = document.getElementById('tgtSel').value;
+  const td = TARGET_DEFAULTS[tgt] || TARGET_DEFAULTS.Nahida;
+  return {
+    target: tgt,
+    encoder: document.getElementById('encSel').value,
+    method: CURRENT_METHOD,
+    target_med_hz: parseFloat(document.getElementById('s_med').value),
+    swing_scale: parseFloat(document.getElementById('s_swing').value),
+    decl_undo_st_s: parseFloat(document.getElementById('s_decl').value),
+    tail_lift_st: parseFloat(document.getElementById('s_tail').value),
+    smooth_ms: parseFloat(document.getElementById('s_sm').value),
+    mora_hl_step_st: parseFloat(document.getElementById('s_mstep').value),
+    tempo_scale: parseFloat(document.getElementById('s_tempo').value),
+    shift_st: parseFloat(document.getElementById('s_shift').value),
+    floor_hz: td.floor,
+    ceil_hz: td.ceil,
+    use_soft_clamp: document.getElementById('c_clamp').checked,
+    mute_breath: document.getElementById('c_mute').checked,
+    anchors: ANCHORS,
+  };
+}
+
+function syncSliderLabels() {
+  for (const [sid, vid] of [['s_med','v_med'],['s_swing','v_swing'],['s_decl','v_decl'],['s_tail','v_tail'],['s_sm','v_sm'],['s_mstep','v_mstep'],['s_tempo','v_tempo'],['s_shift','v_shift']]) {
+    document.getElementById(vid).textContent = document.getElementById(sid).value;
+  }
+}
+
+function onTargetChange() {
+  const tgt = document.getElementById('tgtSel').value;
+  document.getElementById('tgtRefLbl').textContent = tgt;
+  document.getElementById('tgtAudio').src = '/api/target_ref?target=' + encodeURIComponent(tgt);
+  document.getElementById('s_med').value = (TARGET_DEFAULTS[tgt] || TARGET_DEFAULTS.Nahida).med;
+  updateCurve();
+}
+
+function applyPreset() {
+  const p = document.getElementById('presetSel').value;
+  const set = (id, v) => { document.getElementById(id).value = v; };
+  if (p === 'decl_undo_soft') { CURRENT_METHOD = 'decl_undo_tail_lift'; set('s_swing', 0.70); set('s_decl', 3.2); set('s_tail', 3.2); set('s_sm', 22); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'decl_undo') { CURRENT_METHOD = 'decl_undo_tail_lift'; set('s_swing', 0.72); set('s_decl', 3.2); set('s_tail', 3.0); set('s_sm', 16); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = false; }
+  else if (p === 'compress')  { CURRENT_METHOD = 'mean_std_match'; set('s_swing', 0.65); set('s_sm', 14); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'const13')   { CURRENT_METHOD = 'const_shift'; set('s_shift', 13.0); set('s_sm', 0); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = false; }
+  else if (p === 'meanstd')   { CURRENT_METHOD = 'mean_std_match'; set('s_swing', 1.00); set('s_sm', 0); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = false; }
+  else if (p === 'mora2')     { CURRENT_METHOD = 'mora_2level_spline'; set('s_mstep', 3.8); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'hybrid')    { CURRENT_METHOD = 'hybrid_mora'; set('s_mstep', 3.8); set('s_swing', 0.70); set('s_decl', 3.0); set('s_tail', 3.0); set('s_tempo', 1.12); document.getElementById('c_clamp').checked = true; }
+  else if (p === 'raw')       { CURRENT_METHOD = 'no_method'; }
+  updateCurve();
+}
+
+async function loadClip() {
+  const cid = document.getElementById('clipSel').value;
+  const r = await fetch('/api/clip_info?clip=' + encodeURIComponent(cid));
+  CUR_CLIP = await r.json();
+  ANCHORS = [];
+  document.getElementById('clipText').textContent = 'Transcript: ' + (CUR_CLIP.text || '') + `  (${CUR_CLIP.dur_s}s, source med ${CUR_CLIP.src_med_hz} Hz)`;
+  document.getElementById('srcAudio').src = '/api/src_wav?clip=' + encodeURIComponent(cid);
+  await updateCurve();
+}
+
+let _curveTimer = null;
+async function updateCurve() {
+  syncSliderLabels();
+  if (!CUR_CLIP) return;
+  clearTimeout(_curveTimer);
+  _curveTimer = setTimeout(async () => {
+    const r = await fetch('/api/preview_f0', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({clip: CUR_CLIP.id, params: getParams()}),
+    });
+    const d = await r.json();
+    CUR_F0 = d.f0;
+    drawCanvas();
+  }, 40);
+}
+
+function autoPlaceAnchors() {
+  if (!CUR_CLIP) return;
+  ANCHORS = [];
+  const dur = CUR_CLIP.dur_s;
+  const n = Math.min(14, Math.max(6, Math.round(dur / 0.6)));
+  for (let i = 0; i <= n; i++) {
+    ANCHORS.push({t: +(dur * i / n).toFixed(3), delta_st: 0.0});
+  }
+  updateCurve();
+}
+
+function clearAnchors() {
+  ANCHORS = [];
+  updateCurve();
+}
+
+function drawCanvas() {
+  const cvs = document.getElementById('f0Canvas');
+  const ctx = cvs.getContext('2d');
+  const W = cvs.width, H = cvs.height;
+  ctx.clearRect(0, 0, W, H);
+  if (!CUR_CLIP) return;
+  const dur = CUR_CLIP.dur_s;
+  const minHz = 60, maxHz = 460;
+  const xOf = t => 50 + (t / dur) * (W - 70);
+  const yOf = hz => H - 30 - ((hz - minHz) / (maxHz - minHz)) * (H - 58);
+  const tOfX = x => Math.max(0, Math.min(dur, ((x - 50) / (W - 70)) * dur));
+
+  // Target Nahida/Furina band
+  const td = TARGET_DEFAULTS[document.getElementById('tgtSel').value] || TARGET_DEFAULTS.Nahida;
+  ctx.fillStyle = 'rgba(16,185,129,0.14)';
+  ctx.fillRect(50, yOf(td.ceil), W - 70, yOf(td.floor) - yOf(td.ceil));
+
+  // Horizontal grid
+  ctx.strokeStyle = 'rgba(148,163,184,0.18)';
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '11px monospace';
+  for (let hz = 100; hz <= 450; hz += 50) {
+    const y = yOf(hz);
+    ctx.beginPath(); ctx.moveTo(50, y); ctx.lineTo(W - 20, y); ctx.stroke();
+    ctx.fillText(hz + 'Hz', 6, y + 4);
+  }
+
+  // Breath spans & phoneme ribbon
+  for (const run of CUR_CLIP.runs) {
+    if (run.tok === '<breath>') {
+      ctx.fillStyle = 'rgba(56,189,248,0.22)';
+      ctx.fillRect(xOf(run.t0), 22, Math.max(2, xOf(run.t1) - xOf(run.t0)), H - 52);
+    }
+    if ((run.t1 - run.t0) >= 0.045 && run.tok !== '<sil>') {
+      ctx.fillStyle = run.tok === '<breath>' ? '#38bdf8' : '#cbd5e1';
+      ctx.font = '10px monospace';
+      ctx.fillText(run.tok === '<breath>' ? 'BR' : run.tok, xOf((run.t0 + run.t1) / 2) - 5, 14);
+    }
+  }
+
+  // Draw Source F0 (gray)
+  const plotArr = (arr, color, lw) => {
+    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
+    let pen = false;
+    for (let i = 0; i < arr.length; i++) {
+      const hz = arr[i];
+      if (hz > 45) {
+        const x = xOf((i / Math.max(1, arr.length - 1)) * dur);
+        const y = yOf(Math.min(maxHz, Math.max(minHz, hz)));
+        if (!pen) { ctx.moveTo(x, y); pen = true; } else ctx.lineTo(x, y);
+      } else pen = false;
+    }
+    ctx.stroke();
+  };
+  plotArr(CUR_CLIP.f0_ds, '#64748b', 2.0);
+  plotArr(CUR_F0, '#10b981', 3.0);
+
+  // Draw manual anchors (mapped onto curve height!)
+  if (ANCHORS.length >= 2) {
+    ctx.strokeStyle = 'rgba(245,158,11,0.55)'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ANCHORS.forEach((a, idx) => {
+      const y = yOf(td.med * Math.pow(2, a.delta_st / 12));
+      if (idx === 0) ctx.moveTo(xOf(a.t), y); else ctx.lineTo(xOf(a.t), y);
+    });
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  ANCHORS.forEach((a, idx) => {
+    const x = xOf(a.t);
+    const y = yOf(td.med * Math.pow(2, a.delta_st / 12));
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#fef3c7'; ctx.font = '10px monospace';
+    ctx.fillText((a.delta_st >= 0 ? '+' : '') + a.delta_st.toFixed(1) + 'st', x - 14, y - 10);
+  });
+}
+
+// Mouse interaction for pitch canvas
+const cvs = document.getElementById('f0Canvas');
+function canvasPos(e) {
+  const r = cvs.getBoundingClientRect();
+  return [(e.clientX - r.left) * (cvs.width / r.width), (e.clientY - r.top) * (cvs.height / r.height)];
+}
+cvs.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  if (!CUR_CLIP) return;
+  const [mx, my] = canvasPos(e);
+  const dur = CUR_CLIP.dur_s;
+  const td = TARGET_DEFAULTS[document.getElementById('tgtSel').value] || TARGET_DEFAULTS.Nahida;
+  const xOf = t => 50 + (t / dur) * (cvs.width - 70);
+  const yOf = hz => cvs.height - 30 - ((hz - 60) / 400) * (cvs.height - 58);
+  let best = -1, bd = 18;
+  ANCHORS.forEach((a, i) => {
+    const d = Math.hypot(xOf(a.t) - mx, yOf(td.med * Math.pow(2, a.delta_st / 12)) - my);
+    if (d < bd) { bd = d; best = i; }
+  });
+  if (best >= 0) { ANCHORS.splice(best, 1); updateCurve(); }
+});
+cvs.addEventListener('mousedown', e => {
+  if (e.button !== 0 || !CUR_CLIP) return;
+  const [mx, my] = canvasPos(e);
+  const dur = CUR_CLIP.dur_s;
+  const td = TARGET_DEFAULTS[document.getElementById('tgtSel').value] || TARGET_DEFAULTS.Nahida;
+  const xOf = t => 50 + (t / dur) * (cvs.width - 70);
+  const yOf = hz => cvs.height - 30 - ((hz - 60) / 400) * (cvs.height - 58);
+  const hzOfY = y => 60 + ((cvs.height - 30 - y) / (cvs.height - 58)) * 400;
+  let best = -1, bd = 16;
+  ANCHORS.forEach((a, i) => {
+    const d = Math.hypot(xOf(a.t) - mx, yOf(td.med * Math.pow(2, a.delta_st / 12)) - my);
+    if (d < bd) { bd = d; best = i; }
+  });
+  if (best >= 0) { DRAG_IDX = best; return; }
+  const t = Math.max(0, Math.min(dur, ((mx - 50) / (cvs.width - 70)) * dur));
+  const hz = Math.max(100, Math.min(440, hzOfY(my)));
+  const st = Math.max(-8, Math.min(8, 12 * Math.log2(hz / td.med)));
+  ANCHORS.push({t: +t.toFixed(3), delta_st: +st.toFixed(2)});
+  ANCHORS.sort((a, b) => a.t - b.t);
+  DRAG_IDX = ANCHORS.findIndex(a => Math.abs(a.t - t) < 1e-3);
+  updateCurve();
+});
+window.addEventListener('mousemove', e => {
+  if (DRAG_IDX < 0 || !CUR_CLIP) return;
+  const [mx, my] = canvasPos(e);
+  const dur = CUR_CLIP.dur_s;
+  const td = TARGET_DEFAULTS[document.getElementById('tgtSel').value] || TARGET_DEFAULTS.Nahida;
+  const hzOfY = y => 60 + ((cvs.height - 30 - y) / (cvs.height - 58)) * 400;
+  const hz = Math.max(100, Math.min(440, hzOfY(my)));
+  ANCHORS[DRAG_IDX].t = +Math.max(0, Math.min(dur, ((mx - 50) / (cvs.width - 70)) * dur)).toFixed(3);
+  ANCHORS[DRAG_IDX].delta_st = +Math.max(-8, Math.min(8, 12 * Math.log2(hz / td.med))).toFixed(2);
+  drawCanvas();
+});
+window.addEventListener('mouseup', () => {
+  if (DRAG_IDX >= 0) { DRAG_IDX = -1; ANCHORS.sort((a, b) => a.t - b.t); updateCurve(); }
+});
+
+async function playSine() {
+  if (!CUR_CLIP) return;
+  document.getElementById('studioStatus').textContent = 'Synthesizing pure sine F0...';
+  const r = await fetch('/api/synth_sine', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({clip: CUR_CLIP.id, params: getParams()}),
+  });
+  const blob = await r.blob();
+  const el = document.getElementById('sineOut');
+  el.src = URL.createObjectURL(blob);
+  el.play();
+  document.getElementById('studioStatus').textContent = 'Pure sine ready!';
+}
+
+let LAST_VOICE_BLOB = null;
+async function synthVoice() {
+  if (!CUR_CLIP) return;
+  document.getElementById('studioStatus').textContent = 'Running 176M U-ViT + BigVGAN-v2 on RTX 4070 SUPER...';
+  const t0 = performance.now();
+  const r = await fetch('/api/synth_voice', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({clip: CUR_CLIP.id, params: getParams()}),
+  });
+  const blob = await r.blob();
+  LAST_VOICE_BLOB = blob;
+  const dt = ((performance.now() - t0) / 1000).toFixed(2);
+  const el = document.getElementById('voiceOut');
+  el.src = URL.createObjectURL(blob);
+  el.play();
+  document.getElementById('studioStatus').textContent = `Synthesized on GPU in ${dt}s!`;
+}
+
+async function saveTake() {
+  if (!CUR_CLIP) return;
+  const name = prompt('Name for this manual snapshot:', `${CUR_CLIP.id}_${document.getElementById('presetSel').value}`);
+  if (!name) return;
+  const r = await fetch('/api/save_take', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name, clip: CUR_CLIP.id, params: getParams()}),
+  });
+  const d = await r.json();
+  const box = document.getElementById('savedTakes');
+  box.innerHTML = `<div class="take-item"><b>${d.name}</b> (${d.params.target} · ${d.params.encoder} · ${d.params.method})<br>
+    Voice: <audio controls src="/lab/manual_takes/${d.wav}"></audio>
+    Sine: <audio controls src="/lab/manual_takes/${d.sine}"></audio></div>` + box.innerHTML;
+}
+
+async function loadLabResults() {
+  const r = await fetch('/api/lab_results');
+  const d = await r.json();
+  if (!d.records || !d.records.length) {
+    document.getElementById('encSummary').innerHTML = '<div class="card">Lab benchmark still running — refresh in ~30s!</div>';
+    return;
+  }
+  const renderTab = (tabKey, sumId, cardsId, withSine) => {
+    const sub = d.records.filter(x => x.tab === tabKey);
+    // Summary table
+    const bySys = {};
+    sub.forEach(x => { (bySys[x.system] ||= []).push(x); });
+    const avg = (arr, k) => {
+      const vs = arr.map(x => x.metrics?.[k]).filter(v => typeof v === 'number' && isFinite(v));
+      return vs.length ? vs.reduce((a,b)=>a+b,0)/vs.length : NaN;
+    };
+    let tbl = '<div class="card" style="margin-bottom:14px;"><table><tr><th>System</th><th>Anti-Male ↑</th><th>Sim Tgt ↑</th><th>Sim Src ↓</th><th>JA CER ↓</th><th>flat 1-4k ↓</th><th>F0 Hz (r)</th></tr>';
+    Object.keys(bySys).sort().forEach(s => {
+      const g = bySys[s];
+      tbl += `<tr><td><b>${s}</b></td><td><b>${avg(g,'anti_male_margin').toFixed(3)}</b></td><td>${avg(g,'sim_tgt').toFixed(3)}</td><td>${avg(g,'sim_src').toFixed(3)}</td><td><b>${(avg(g,'cer')*100).toFixed(1)}%</b></td><td>${avg(g,'flat_1_4k').toFixed(3)}</td><td>${avg(g,'conv_med_f0_hz').toFixed(0)} (${avg(g,'f0_corr').toFixed(2)})</td></tr>`;
+    });
+    tbl += '</table></div>';
+    document.getElementById(sumId).innerHTML = tbl;
+
+    // Group by pair_key
+    const byPk = {};
+    sub.forEach(x => { (byPk[x.pair_key] ||= []).push(x); });
+    let html = '';
+    Object.keys(byPk).forEach(pk => {
+      const grp = byPk[pk].sort((a,b) => a.system.localeCompare(b.system));
+      const f = grp[0];
+      const srcRel = '/lab/wavs/' + f.src_wav.split('/').pop();
+      html += `<div class="card" style="margin-bottom:14px;">
+        <div style="margin-bottom:8px;"><b>${pk}</b> &nbsp; <span style="color:#fde68a; font-size:12px;">${f.gt_text}</span></div>
+        <div class="row" style="margin-bottom:10px;">
+          <div style="flex:1;"><label>SOURCE (${f.src_speaker})</label><audio controls preload="none" src="${srcRel}"></audio></div>
+          <div style="flex:1;"><label>REAL TARGET VOICE (${f.tgt_speaker})</label><audio controls preload="none" src="/api/target_ref?target=${encodeURIComponent(f.tgt_speaker)}"></audio></div>
+        </div>
+        <div class="ctrl-grid">`;
+      grp.forEach(item => {
+        const wRel = '/lab/wavs/' + item.wav_path.split('/').pop();
+        const m = item.metrics || {};
+        const sineHtml = (withSine && item.sine_wav) ? `<label style="margin-top:4px;">Pure Sine F0</label><audio controls preload="none" src="/lab/wavs/${item.sine_wav.split('/').pop()}"></audio>` : '';
+        html += `<div class="take-item">
+          <div style="font-weight:700; font-size:12px; color:#93c5fd;">${item.system}</div>
+          <div style="font-size:11px; color:#cbd5e1; margin:3px 0;">
+            <span class="badge">AntiM ${(m.anti_male_margin||0).toFixed(2)}</span>
+            <span class="badge">SimT ${(m.sim_tgt||0).toFixed(2)}</span>
+            <span class="badge">CER ${((m.cer||0)*100).toFixed(1)}%</span>
+            <span class="badge">${(m.conv_med_f0_hz||0).toFixed(0)}Hz</span>
+          </div>
+          <audio controls preload="none" src="${wRel}"></audio>
+          ${sineHtml}
+        </div>`;
+      });
+      html += '</div></div>';
+    });
+    document.getElementById(cardsId).innerHTML = html;
+  };
+  renderTab('encoder_ab', 'encSummary', 'encCards', false);
+  renderTab('simple_f0', 'f0Summary', 'f0Cards', true);
+}
+
+async function init() {
+  const r = await fetch('/api/clips');
+  CLIPS = await r.json();
+  const sel = document.getElementById('clipSel');
+  sel.innerHTML = CLIPS.map(c => `<option value="${c.id}">${c.label}</option>`).join('');
+  onTargetChange();
+  await loadClip();
+  await loadLabResults();
+}
+init();
+</script>
+</body>
+</html>
+"""
+
+
+def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, obj: Any, code: int = 200) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(self, data: bytes, ctype: str, code: int = 200) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            u = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(u.query)
+            if u.path in ("/", "/index.html"):
+                self._send_bytes(STUDIO_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if u.path == "/api/clips":
+                self._send_json([{"id": c["id"], "label": c["label"]} for c in engine.clips.values()])
+                return
+            if u.path == "/api/clip_info":
+                cid = qs.get("clip", [next(iter(engine.clips))])[0]
+                c = engine.clips[cid]
+                # Downsample f0 slightly (every 2 frames = ~21ms) for snappy canvas redraws
+                f0_ds = [round(float(x), 1) for x in c["f0"][::2]]
+                self._send_json({
+                    "id": c["id"], "label": c["label"], "text": c["text"],
+                    "dur_s": c["dur_s"], "src_med_hz": c["src_med_hz"],
+                    "f0_ds": f0_ds, "runs": c["runs"], "morae": c["morae"],
+                })
+                return
+            if u.path == "/api/src_wav":
+                cid = qs.get("clip", [next(iter(engine.clips))])[0]
+                self._send_bytes(wav_to_bytes(engine.clips[cid]["wav"]), "audio/wav")
+                return
+            if u.path == "/api/target_ref":
+                tgt = qs.get("target", ["Nahida"])[0]
+                p = Path(engine.ref_single_wav.get(tgt, engine.ref_single_wav["Nahida"]))
+                self._send_bytes(p.read_bytes(), "audio/wav")
+                return
+            if u.path == "/api/lab_results":
+                rp = LAB_DIR / "results.json"
+                if rp.exists():
+                    self._send_json({"records": json.loads(rp.read_text(encoding="utf-8"))})
+                else:
+                    self._send_json({"records": []})
+                return
+            if u.path.startswith("/lab/"):
+                rel = u.path[len("/lab/"):]
+                fp = (LAB_DIR / rel).resolve()
+                if str(fp).startswith(str(LAB_DIR.resolve())) and fp.is_file():
+                    ctype = "audio/wav" if fp.suffix == ".wav" else ("image/png" if fp.suffix == ".png" else "application/octet-stream")
+                    self._send_bytes(fp.read_bytes(), ctype)
+                    return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+            u = urllib.parse.urlparse(self.path)
+            if u.path == "/api/preview_f0":
+                f0_out, _ = engine.compute_f0(body["clip"], body.get("params", {}))
+                self._send_json({"f0": [round(float(x), 1) for x in f0_out[::2]]})
+                return
+            if u.path == "/api/synth_sine":
+                data = engine.synthesize_sine(body["clip"], body.get("params", {}))
+                self._send_bytes(data, "audio/wav")
+                return
+            if u.path == "/api/synth_voice":
+                data, _ = engine.synthesize_voice(body["clip"], body.get("params", {}))
+                self._send_bytes(data, "audio/wav")
+                return
+            if u.path == "/api/save_take":
+                safe_name = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in str(body.get("name", "take")))[:64]
+                stamp = int(time.time())
+                base = f"{safe_name}_{stamp}"
+                params = body.get("params", {})
+                v_bytes, _ = engine.synthesize_voice(body["clip"], params)
+                s_bytes = engine.synthesize_sine(body["clip"], params)
+                (SAVED_TAKES_DIR / f"{base}.wav").write_bytes(v_bytes)
+                (SAVED_TAKES_DIR / f"{base}_sine.wav").write_bytes(s_bytes)
+                (SAVED_TAKES_DIR / f"{base}.json").write_text(json.dumps({"clip": body["clip"], "params": params}, indent=2), encoding="utf-8")
+                self._send_json({"name": safe_name, "wav": f"{base}.wav", "sine": f"{base}_sine.wav", "params": params})
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    return Handler
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8772)
+    args = ap.parse_args()
+    engine = LocalStudioEngine()
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    print(f"[Studio] Listening on http://{args.host}:{args.port}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
