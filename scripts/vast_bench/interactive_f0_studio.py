@@ -185,7 +185,7 @@ class LocalStudioEngine:
         self._legacy_net = net
         return net
 
-    def compute_f0_and_telemetry(self, clip_id: str, params: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def compute_f0_and_telemetry(self, clip_id: str, params: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         cl = self.clips[clip_id]
         method = str(params.get("method", "lung_air_cumulative"))
         lung_reset = str(params.get("lung_reset_mode", "breath_only"))
@@ -193,11 +193,12 @@ class LocalStudioEngine:
         leaky = float(params.get("leaky_refill", 0.0))
         if method == "subglottal_leaky_tank" and leaky <= 0.0:
             leaky = 0.85
+        tgt_med = float(params.get("target_med_hz", 276.0))
         f0_out = transform_f0_simple(
             cl["f0"], cl["uv"], cl["ids"],
             rms_db=cl["rms_db"],
             method=method,
-            target_med_hz=float(params.get("target_med_hz", 276.0)),
+            target_med_hz=tgt_med,
             shift_st=float(params.get("shift_st", 13.0)),
             swing_scale=float(params.get("swing_scale", 0.70)),
             decl_undo_st_s=float(params.get("decl_undo_st_s", 2.5)),
@@ -228,10 +229,17 @@ class LocalStudioEngine:
             reset_mode=lung_reset, energy_exp=energy_exp,
             leaky_refill=leaky if method == "subglottal_leaky_tank" else 0.0,
         )
-        return f0_out, uv_eff, u_air, sag_db
+        # Exact net pitch adjustment (semitones) caused by EVERYTHING OTHER THAN target median shift!
+        v = (cl["f0"] > 45.0) & (f0_out > 45.0)
+        delta_non_med = np.full_like(f0_out, np.nan, dtype=np.float32)
+        if v.any():
+            src_med = float(np.median(cl["f0"][v]))
+            f0_med_only = cl["f0"] * (tgt_med / max(src_med, 1.0))
+            delta_non_med[v] = (12.0 * np.log2(np.maximum(f0_out[v], 1.0) / np.maximum(f0_med_only[v], 1.0))).astype(np.float32)
+        return f0_out, uv_eff, u_air, sag_db, delta_non_med, cl["rms_db"]
 
     def compute_f0(self, clip_id: str, params: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-        f0_out, uv_eff, _, _ = self.compute_f0_and_telemetry(clip_id, params)
+        f0_out, uv_eff, _, _, _, _ = self.compute_f0_and_telemetry(clip_id, params)
         return f0_out, uv_eff
 
     def synthesize_sine(self, clip_id: str, params: dict[str, Any]) -> bytes:
@@ -337,7 +345,10 @@ STUDIO_HTML = r"""<!doctype html>
   button.sec { background: #334155; }
   button.ok { background: #059669; }
   button.warn { background: #d97706; }
-  canvas { width: 100%; height: 340px; background: #0b1120; border: 1px solid var(--border); border-radius: 8px; cursor: crosshair; display: block; }
+  canvas { width: 100%; background: #0b1120; border: 1px solid var(--border); border-radius: 8px; display: block; }
+  #f0Canvas { height: 280px; cursor: crosshair; }
+  #deltaCanvas, #energyCanvas { height: 155px; margin-top: 8px; }
+  .sublbl { font-size: 11px; color: var(--muted); margin: 8px 0 3px; display: flex; justify-content: space-between; }
   audio { width: 100%; height: 36px; margin-top: 4px; }
   .status { font-size: 12px; color: #a7f3d0; margin-left: 8px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
@@ -421,7 +432,12 @@ STUDIO_HTML = r"""<!doctype html>
         <button class="sec" onclick="clearAnchors()">Reset Anchors</button>
       </div>
     </div>
-    <canvas id="f0Canvas" width="1400" height="340"></canvas>
+    <div class="sublbl"><span><b>Subplot 1: Pitch Trajectory (Hz)</b> — Gray = Source · Green = Converted F0 · Shaded = Target p10–p90 · Blue = &lt;breath&gt;</span><span>Click/drag orange dots to sculpt</span></div>
+    <canvas id="f0Canvas" width="1400" height="280"></canvas>
+    <div class="sublbl"><span><b>Subplot 2: Accumulated Pitch Adjustment (Excluding Target Median Shift, in Semitones)</b> — Net ΔF0 from swing compression + lung-air/energy lift + soft clamp + manual anchors</span><span>0.0 st = pure median shift</span></div>
+    <canvas id="deltaCanvas" width="1400" height="155"></canvas>
+    <div class="sublbl"><span><b>Subplot 3: Energy &amp; Cumulative Used Lung Air</b> — Purple Fill = Used Lung Air (0–100%, resets on &lt;breath&gt;) · Cyan = Frame RMS (dBFS) · Yellow = Energy Sag (dB below active ref)</span><span>Aligned in time</span></div>
+    <canvas id="energyCanvas" width="1400" height="155"></canvas>
     <div style="margin-top:12px;" class="ctrl-grid">
       <div><label>Target Median Hz <span class="val" id="v_med">276</span></label><input id="s_med" type="range" min="180" max="400" step="2" value="276" oninput="updateCurve()"></div>
       <div><label>Swing Scale <span class="val" id="v_swing">0.72</span></label><input id="s_swing" type="range" min="0.25" max="1.35" step="0.05" value="0.72" oninput="updateCurve()"></div>
@@ -448,7 +464,6 @@ STUDIO_HTML = r"""<!doctype html>
         <div style="display:flex; gap:8px; flex-wrap:wrap; font-size:11px; margin-top:4px;">
           <label><input id="c_clamp" type="checkbox" checked onchange="updateCurve()"> Soft Clamp</label>
           <label><input id="c_cf0" type="checkbox" checked onchange="updateCurve()"> Keep CF0</label>
-          <label><input id="c_energy" type="checkbox" checked onchange="drawCanvas()"> Show Lung Air &amp; RMS</label>
           <label><input id="c_mute" type="checkbox"> Mute &lt;breath&gt;</label>
         </div>
       </div>
@@ -499,6 +514,8 @@ let CUR_CLIP = null;
 let CUR_F0 = [];
 let CUR_UAIR = [];
 let CUR_SAG = [];
+let CUR_DELTA = [];
+let CUR_RMS = [];
 let ANCHORS = []; // [{t, delta_st}]
 let DRAG_IDX = -1;
 let CURRENT_METHOD = "lung_air_cumulative";
@@ -608,6 +625,8 @@ async function updateCurve() {
     CUR_F0 = d.f0;
     CUR_UAIR = d.u_air || [];
     CUR_SAG = d.sag_db || [];
+    CUR_DELTA = d.delta_non_med_st || [];
+    CUR_RMS = d.rms_db || [];
     drawCanvas();
   }, 40);
 }
@@ -628,89 +647,58 @@ function clearAnchors() {
   updateCurve();
 }
 
+function drawBreathSpans(ctx, W, H, dur, topPad, botPad) {
+  const xOf = t => 56 + (t / dur) * (W - 76);
+  for (const run of CUR_CLIP.runs) {
+    if (run.tok === '<breath>') {
+      ctx.fillStyle = 'rgba(56,189,248,0.20)';
+      ctx.fillRect(xOf(run.t0), topPad, Math.max(2, xOf(run.t1) - xOf(run.t0)), H - topPad - botPad);
+    }
+  }
+}
+
 function drawCanvas() {
+  if (!CUR_CLIP) return;
+  const dur = CUR_CLIP.dur_s;
+  const xOf = (t, W) => 56 + (t / dur) * (W - 76);
+
+  // ===== SUBPLOT 1: PURE PITCH (Hz) =====
   const cvs = document.getElementById('f0Canvas');
   const ctx = cvs.getContext('2d');
   const W = cvs.width, H = cvs.height;
   ctx.clearRect(0, 0, W, H);
-  if (!CUR_CLIP) return;
-  const dur = CUR_CLIP.dur_s;
   const minHz = 60, maxHz = 460;
-  const xOf = t => 50 + (t / dur) * (W - 70);
-  const yOf = hz => H - 30 - ((hz - minHz) / (maxHz - minHz)) * (H - 58);
-  const tOfX = x => Math.max(0, Math.min(dur, ((x - 50) / (W - 70)) * dur));
+  const yOf = hz => H - 24 - ((hz - minHz) / (maxHz - minHz)) * (H - 48);
 
-  // Target Nahida/Furina band
   const td = TARGET_DEFAULTS[document.getElementById('tgtSel').value] || TARGET_DEFAULTS.Nahida;
   ctx.fillStyle = 'rgba(16,185,129,0.14)';
-  ctx.fillRect(50, yOf(td.ceil), W - 70, yOf(td.floor) - yOf(td.ceil));
+  ctx.fillRect(56, yOf(td.ceil), W - 76, yOf(td.floor) - yOf(td.ceil));
 
-  // Horizontal grid
   ctx.strokeStyle = 'rgba(148,163,184,0.18)';
   ctx.fillStyle = '#94a3b8';
   ctx.font = '11px monospace';
   for (let hz = 100; hz <= 450; hz += 50) {
     const y = yOf(hz);
-    ctx.beginPath(); ctx.moveTo(50, y); ctx.lineTo(W - 20, y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(56, y); ctx.lineTo(W - 20, y); ctx.stroke();
     ctx.fillText(hz + 'Hz', 6, y + 4);
   }
 
-  // Breath spans & phoneme ribbon
+  drawBreathSpans(ctx, W, H, dur, 20, 24);
   for (const run of CUR_CLIP.runs) {
-    if (run.tok === '<breath>') {
-      ctx.fillStyle = 'rgba(56,189,248,0.22)';
-      ctx.fillRect(xOf(run.t0), 22, Math.max(2, xOf(run.t1) - xOf(run.t0)), H - 52);
-    }
     if ((run.t1 - run.t0) >= 0.045 && run.tok !== '<sil>') {
       ctx.fillStyle = run.tok === '<breath>' ? '#38bdf8' : '#cbd5e1';
       ctx.font = '10px monospace';
-      ctx.fillText(run.tok === '<breath>' ? 'BR' : run.tok, xOf((run.t0 + run.t1) / 2) - 5, 14);
+      ctx.fillText(run.tok === '<breath>' ? 'BR' : run.tok, xOf((run.t0 + run.t1) / 2, W) - 5, 13);
     }
   }
 
-  // Optional Used Lung Air (purple fill at bottom) & RMS Energy Sag (amber dotted) telemetry overlay!
-  if (document.getElementById('c_energy')?.checked && CUR_UAIR.length > 1) {
-    const baseH = H - 30;
-    const bandH = 88;
-    ctx.fillStyle = 'rgba(168,85,247,0.22)';
-    ctx.strokeStyle = 'rgba(192,132,252,0.85)';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.moveTo(xOf(0), baseH);
-    for (let i = 0; i < CUR_UAIR.length; i++) {
-      const x = xOf((i / Math.max(1, CUR_UAIR.length - 1)) * dur);
-      const y = baseH - Math.min(1, Math.max(0, CUR_UAIR[i])) * bandH;
-      ctx.lineTo(x, y);
-    }
-    ctx.lineTo(xOf(dur), baseH);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    if (CUR_SAG.length > 1) {
-      ctx.strokeStyle = 'rgba(251,191,36,0.65)';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      for (let i = 0; i < CUR_SAG.length; i++) {
-        const x = xOf((i / Math.max(1, CUR_SAG.length - 1)) * dur);
-        const y = baseH - Math.min(1, Math.max(0, CUR_SAG[i] / 18.0)) * bandH;
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-    }
-    ctx.fillStyle = '#d8b4fe';
-    ctx.font = '10px monospace';
-    ctx.fillText('Purple=Used Lung Air (0..100%) | Yellow=Energy Sag (dB)', 56, H - 10);
-  }
-
-  // Draw Source F0 (gray)
   const plotArr = (arr, color, lw) => {
     ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
     let pen = false;
     for (let i = 0; i < arr.length; i++) {
       const hz = arr[i];
       if (hz > 45) {
-        const x = xOf((i / Math.max(1, arr.length - 1)) * dur);
+        const x = xOf((i / Math.max(1, arr.length - 1)) * dur, W);
         const y = yOf(Math.min(maxHz, Math.max(minHz, hz)));
         if (!pen) { ctx.moveTo(x, y); pen = true; } else ctx.lineTo(x, y);
       } else pen = false;
@@ -720,18 +708,18 @@ function drawCanvas() {
   plotArr(CUR_CLIP.f0_ds, '#64748b', 2.0);
   plotArr(CUR_F0, '#10b981', 3.0);
 
-  // Draw manual anchors (mapped onto curve height!)
+  // Manual pitch anchors
   if (ANCHORS.length >= 2) {
     ctx.strokeStyle = 'rgba(245,158,11,0.55)'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
     ctx.beginPath();
     ANCHORS.forEach((a, idx) => {
       const y = yOf(td.med * Math.pow(2, a.delta_st / 12));
-      if (idx === 0) ctx.moveTo(xOf(a.t), y); else ctx.lineTo(xOf(a.t), y);
+      if (idx === 0) ctx.moveTo(xOf(a.t, W), y); else ctx.lineTo(xOf(a.t, W), y);
     });
     ctx.stroke(); ctx.setLineDash([]);
   }
-  ANCHORS.forEach((a, idx) => {
-    const x = xOf(a.t);
+  ANCHORS.forEach((a) => {
+    const x = xOf(a.t, W);
     const y = yOf(td.med * Math.pow(2, a.delta_st / 12));
     ctx.fillStyle = '#f59e0b';
     ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
@@ -739,6 +727,116 @@ function drawCanvas() {
     ctx.fillStyle = '#fef3c7'; ctx.font = '10px monospace';
     ctx.fillText((a.delta_st >= 0 ? '+' : '') + a.delta_st.toFixed(1) + 'st', x - 14, y - 10);
   });
+
+  // ===== SUBPLOT 2: ACCUMULATED PITCH ADJUSTMENT (EXCLUDING TARGET MEDIAN, st) =====
+  const dCvs = document.getElementById('deltaCanvas');
+  const dCtx = dCvs.getContext('2d');
+  const dW = dCvs.width, dH = dCvs.height;
+  dCtx.clearRect(0, 0, dW, dH);
+  const stMin = -7.5, stMax = 7.5;
+  const ySt = st => dH - 22 - ((st - stMin) / (stMax - stMin)) * (dH - 36);
+
+  drawBreathSpans(dCtx, dW, dH, dur, 10, 22);
+  dCtx.font = '11px monospace';
+  for (const st of [-6, -3, 0, 3, 6]) {
+    const y = ySt(st);
+    dCtx.strokeStyle = st === 0 ? 'rgba(226,232,240,0.45)' : 'rgba(148,163,184,0.16)';
+    dCtx.lineWidth = st === 0 ? 1.4 : 1.0;
+    dCtx.beginPath(); dCtx.moveTo(56, y); dCtx.lineTo(dW - 20, y); dCtx.stroke();
+    dCtx.fillStyle = st === 0 ? '#e2e8f0' : '#94a3b8';
+    dCtx.fillText((st > 0 ? '+' : '') + st + 'st', 8, y + 4);
+  }
+
+  if (CUR_DELTA.length > 1) {
+    // Shaded positive (teal) / negative (rose) adjustment area vs 0 st baseline
+    const y0 = ySt(0);
+    for (let i = 1; i < CUR_DELTA.length; i++) {
+      const a = CUR_DELTA[i - 1], b = CUR_DELTA[i];
+      if (a === null || b === null || !isFinite(a) || !isFinite(b)) continue;
+      const x1 = xOf(((i - 1) / (CUR_DELTA.length - 1)) * dur, dW);
+      const x2 = xOf((i / (CUR_DELTA.length - 1)) * dur, dW);
+      const y1 = ySt(Math.max(stMin, Math.min(stMax, a)));
+      const y2 = ySt(Math.max(stMin, Math.min(stMax, b)));
+      dCtx.fillStyle = ((a + b) * 0.5 >= 0) ? 'rgba(45,212,191,0.22)' : 'rgba(251,113,133,0.22)';
+      dCtx.beginPath(); dCtx.moveTo(x1, y0); dCtx.lineTo(x1, y1); dCtx.lineTo(x2, y2); dCtx.lineTo(x2, y0); dCtx.closePath(); dCtx.fill();
+    }
+    dCtx.strokeStyle = '#2dd4bf';
+    dCtx.lineWidth = 2.4;
+    dCtx.beginPath();
+    let pen = false;
+    for (let i = 0; i < CUR_DELTA.length; i++) {
+      const v = CUR_DELTA[i];
+      if (v !== null && isFinite(v)) {
+        const x = xOf((i / (CUR_DELTA.length - 1)) * dur, dW);
+        const y = ySt(Math.max(stMin, Math.min(stMax, v)));
+        if (!pen) { dCtx.moveTo(x, y); pen = true; } else dCtx.lineTo(x, y);
+      } else pen = false;
+    }
+    dCtx.stroke();
+  }
+
+  // ===== SUBPLOT 3: ENERGY (RMS dBFS, SAG dB) & CUMULATIVE USED LUNG AIR (0..100%) =====
+  const eCvs = document.getElementById('energyCanvas');
+  const eCtx = eCvs.getContext('2d');
+  const eW = eCvs.width, eH = eCvs.height;
+  eCtx.clearRect(0, 0, eW, eH);
+  const yPct = p => eH - 22 - Math.max(0, Math.min(1, p)) * (eH - 36);
+
+  drawBreathSpans(eCtx, eW, eH, dur, 10, 22);
+  eCtx.font = '11px monospace';
+  for (const pct of [0, 0.25, 0.5, 0.75, 1.0]) {
+    const y = yPct(pct);
+    eCtx.strokeStyle = 'rgba(148,163,184,0.16)';
+    eCtx.lineWidth = 1.0;
+    eCtx.beginPath(); eCtx.moveTo(56, y); eCtx.lineTo(eW - 20, y); eCtx.stroke();
+    eCtx.fillStyle = '#c084fc';
+    eCtx.fillText(Math.round(pct * 100) + '%', 10, y + 4);
+  }
+  // Time ticks on bottom subplot
+  eCtx.fillStyle = '#94a3b8';
+  for (let t = 0; t <= dur; t += 1.0) {
+    eCtx.fillText(t.toFixed(0) + 's', xOf(t, eW) - 5, eH - 6);
+  }
+
+  // Used Lung Air (0..100% purple fill)
+  if (CUR_UAIR.length > 1) {
+    eCtx.fillStyle = 'rgba(168,85,247,0.24)';
+    eCtx.strokeStyle = '#c084fc';
+    eCtx.lineWidth = 2.0;
+    eCtx.beginPath();
+    eCtx.moveTo(xOf(0, eW), yPct(0));
+    for (let i = 0; i < CUR_UAIR.length; i++) {
+      eCtx.lineTo(xOf((i / (CUR_UAIR.length - 1)) * dur, eW), yPct(CUR_UAIR[i]));
+    }
+    eCtx.lineTo(xOf(dur, eW), yPct(0));
+    eCtx.closePath();
+    eCtx.fill();
+    eCtx.stroke();
+  }
+  // Frame RMS dBFS mapped [-60..-5 dB] -> [0..1] (cyan line)
+  if (CUR_RMS.length > 1) {
+    eCtx.strokeStyle = 'rgba(56,189,248,0.75)';
+    eCtx.lineWidth = 1.4;
+    eCtx.beginPath();
+    for (let i = 0; i < CUR_RMS.length; i++) {
+      const x = xOf((i / (CUR_RMS.length - 1)) * dur, eW);
+      const y = yPct((CUR_RMS[i] + 60.0) / 55.0);
+      if (i === 0) eCtx.moveTo(x, y); else eCtx.lineTo(x, y);
+    }
+    eCtx.stroke();
+  }
+  // Energy Sag dB mapped [0..20 dB] -> [0..1] (yellow line)
+  if (CUR_SAG.length > 1) {
+    eCtx.strokeStyle = '#fbbf24';
+    eCtx.lineWidth = 1.6;
+    eCtx.beginPath();
+    for (let i = 0; i < CUR_SAG.length; i++) {
+      const x = xOf((i / (CUR_SAG.length - 1)) * dur, eW);
+      const y = yPct(CUR_SAG[i] / 20.0);
+      if (i === 0) eCtx.moveTo(x, y); else eCtx.lineTo(x, y);
+    }
+    eCtx.stroke();
+  }
 }
 
 // Mouse interaction for pitch canvas
@@ -753,8 +851,8 @@ cvs.addEventListener('contextmenu', e => {
   const [mx, my] = canvasPos(e);
   const dur = CUR_CLIP.dur_s;
   const td = TARGET_DEFAULTS[document.getElementById('tgtSel').value] || TARGET_DEFAULTS.Nahida;
-  const xOf = t => 50 + (t / dur) * (cvs.width - 70);
-  const yOf = hz => cvs.height - 30 - ((hz - 60) / 400) * (cvs.height - 58);
+  const xOf = t => 56 + (t / dur) * (cvs.width - 76);
+  const yOf = hz => cvs.height - 24 - ((hz - 60) / 400) * (cvs.height - 48);
   let best = -1, bd = 18;
   ANCHORS.forEach((a, i) => {
     const d = Math.hypot(xOf(a.t) - mx, yOf(td.med * Math.pow(2, a.delta_st / 12)) - my);
@@ -767,16 +865,16 @@ cvs.addEventListener('mousedown', e => {
   const [mx, my] = canvasPos(e);
   const dur = CUR_CLIP.dur_s;
   const td = TARGET_DEFAULTS[document.getElementById('tgtSel').value] || TARGET_DEFAULTS.Nahida;
-  const xOf = t => 50 + (t / dur) * (cvs.width - 70);
-  const yOf = hz => cvs.height - 30 - ((hz - 60) / 400) * (cvs.height - 58);
-  const hzOfY = y => 60 + ((cvs.height - 30 - y) / (cvs.height - 58)) * 400;
+  const xOf = t => 56 + (t / dur) * (cvs.width - 76);
+  const yOf = hz => cvs.height - 24 - ((hz - 60) / 400) * (cvs.height - 48);
+  const hzOfY = y => 60 + ((cvs.height - 24 - y) / (cvs.height - 48)) * 400;
   let best = -1, bd = 16;
   ANCHORS.forEach((a, i) => {
     const d = Math.hypot(xOf(a.t) - mx, yOf(td.med * Math.pow(2, a.delta_st / 12)) - my);
     if (d < bd) { bd = d; best = i; }
   });
   if (best >= 0) { DRAG_IDX = best; return; }
-  const t = Math.max(0, Math.min(dur, ((mx - 50) / (cvs.width - 70)) * dur));
+  const t = Math.max(0, Math.min(dur, ((mx - 56) / (cvs.width - 76)) * dur));
   const hz = Math.max(100, Math.min(440, hzOfY(my)));
   const st = Math.max(-8, Math.min(8, 12 * Math.log2(hz / td.med)));
   ANCHORS.push({t: +t.toFixed(3), delta_st: +st.toFixed(2)});
@@ -789,9 +887,9 @@ window.addEventListener('mousemove', e => {
   const [mx, my] = canvasPos(e);
   const dur = CUR_CLIP.dur_s;
   const td = TARGET_DEFAULTS[document.getElementById('tgtSel').value] || TARGET_DEFAULTS.Nahida;
-  const hzOfY = y => 60 + ((cvs.height - 30 - y) / (cvs.height - 58)) * 400;
+  const hzOfY = y => 60 + ((cvs.height - 24 - y) / (cvs.height - 48)) * 400;
   const hz = Math.max(100, Math.min(440, hzOfY(my)));
-  ANCHORS[DRAG_IDX].t = +Math.max(0, Math.min(dur, ((mx - 50) / (cvs.width - 70)) * dur)).toFixed(3);
+  ANCHORS[DRAG_IDX].t = +Math.max(0, Math.min(dur, ((mx - 56) / (cvs.width - 76)) * dur)).toFixed(3);
   ANCHORS[DRAG_IDX].delta_st = +Math.max(-8, Math.min(8, 12 * Math.log2(hz / td.med))).toFixed(2);
   drawCanvas();
 });
@@ -995,11 +1093,13 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
             u = urllib.parse.urlparse(self.path)
             if u.path == "/api/preview_f0":
-                f0_out, _, u_air, sag_db = engine.compute_f0_and_telemetry(body["clip"], body.get("params", {}))
+                f0_out, _, u_air, sag_db, delta_non_med, rms_db = engine.compute_f0_and_telemetry(body["clip"], body.get("params", {}))
                 self._send_json({
                     "f0": [round(float(x), 1) for x in f0_out[::2]],
                     "u_air": [round(float(x), 3) for x in u_air[::2]],
                     "sag_db": [round(float(x), 2) for x in sag_db[::2]],
+                    "delta_non_med_st": [(None if not math.isfinite(float(x)) else round(float(x), 2)) for x in delta_non_med[::2]],
+                    "rms_db": [round(float(x), 1) for x in rms_db[::2]],
                 })
                 return
             if u.path == "/api/synth_sine":
