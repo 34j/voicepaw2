@@ -838,7 +838,7 @@ const ENC_SPECS = {
   },
   crazy_franken_kotoba_knn: {
     title: '★ CRAZY: Franken-Target kNN (Phoneme+Triphone+Delta Gated)',
-    svg: flowSvg([
+    svg: boxSvg([
       {t:'LoRA E_phon', s:'Hard 46-cls Gate', bg:'#064e3b', bd:'#10b981'},
       {t:'220-Clip Bank', s:'156k Real Frames', bg:'#1e3a5f', bd:'#38bdf8'},
       {t:'Triphone+Δ kNN', s:'Top-8 Real Target', bg:'#4a1d6a', bd:'#c084fc'},
@@ -848,7 +848,7 @@ const ENC_SPECS = {
   },
   crazy_viterbi_utau_kotoba: {
     title: '★ CRAZY: Neural UTAU (Viterbi Contiguous-Chunk Stitching)',
-    svg: flowSvg([
+    svg: boxSvg([
       {t:'LoRA E_phon', s:'100% Phon Gate', bg:'#064e3b', bd:'#10b981'},
       {t:'Viterbi DP', s:'+0.42 Cont Bonus', bg:'#7c2d12', bd:'#f97316'},
       {t:'~85ms Snippets', s:'Whole Real Moras', bg:'#1e3a5f', bd:'#38bdf8'},
@@ -858,7 +858,7 @@ const ENC_SPECS = {
   },
   crazy_coarse_to_fine_ode: {
     title: '★ CRAZY: eDiff-I Coarse-to-Fine ODE Swap (Pareto Champ!)',
-    svg: flowSvg([
+    svg: boxSvg([
       {t:'ODE t ∈ [0, 0.5)', s:'Franken-Target', bg:'#064e3b', bd:'#10b981'},
       {t:'Swap @ t=0.50', s:'Dual Conditioning', bg:'#78350f', bd:'#f59e0b'},
       {t:'ODE t ∈ [0.5, 1]', s:'Raw Kotoba Fine', bg:'#1e3a5f', bd:'#38bdf8'},
@@ -868,7 +868,7 @@ const ENC_SPECS = {
   },
   crazy_franken_mel_sdedit: {
     title: '★ CRAZY: Audio SDEdit (Real Stitched Target Mel @ t0=0.40)',
-    svg: flowSvg([
+    svg: boxSvg([
       {t:'Viterbi Bank', s:'Real Target Mel', bg:'#7c2d12', bd:'#f97316'},
       {t:'Add Noise t0=0.4', s:'0.6·ε + 0.4·Mel', bg:'#4a1d6a', bd:'#c084fc'},
       {t:'ODE t: 0.4 → 1.0', s:'Re-Pitch & Weld', bg:'#1e3a5f', bd:'#38bdf8'},
@@ -878,7 +878,7 @@ const ENC_SPECS = {
   },
   crazy_neg_prompt_cfg: {
     title: '★ CRAZY: Negative-Prompt Anti-Male CFG (+Tgt − Neuvillette)',
-    svg: flowSvg([
+    svg: boxSvg([
       {t:'Raw Kotoba', s:'95-Spk Base U-ViT', bg:'#1e3a5f', bd:'#38bdf8'},
       {t:'+1.6·(v_Tgt−v_u)', s:'Positive Target', bg:'#064e3b', bd:'#10b981'},
       {t:'−0.55·v_Neuv', s:'Repel Deep Male!', bg:'#5c1c1c', bd:'#ef4444'},
