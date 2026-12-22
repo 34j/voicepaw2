@@ -80,12 +80,16 @@ class LocalStudioEngine:
         print(f"[Studio] Initializing on {self.dev} ({torch.cuda.get_device_name(0) if self.dev.type == 'cuda' else 'CPU'})...", flush=True)
         self.ck = pull_local_models()
         self.mel_ext = BigVGANMelSpectrogram().to(self.dev).eval()
-        self.vocoder = BigVGANv2Vocoder(use_pretrained=True).to(self.dev).eval()
-        self.phon_net, self.phon_meta, phon_extra = load_phon_vc(self.ck["v6"] / "phon_fsq4_base", self.dev)
+        self.vocoder = BigVGANv2Vocoder(use_pretrained=True).eval()
+        # Pre-load vocoder & phon_net onto CPU RAM so idle VRAM stays ~0.1 GiB and peak stays <1.3 GiB!
+        self.vocoder.load(torch.device("cpu"))
+        self.phon_net, self.phon_meta, phon_extra = load_phon_vc(self.ck["v6"] / "phon_fsq4_base", torch.device("cpu"))
+        self.phon_net = self.phon_net.to(dtype=torch.bfloat16)
         self.mel_mean = phon_extra["mel_mean"].float().to(self.dev)
         self.mel_std = phon_extra["mel_std"].float().to(self.dev)
         self.spk_name_to_id: dict[str, int] = self.phon_meta["spk_name_to_id"]
         self.ref_mel, _, self.ref_single_wav = load_target_ref_mels(self.mel_ext, self.mel_mean, self.mel_std, self.dev)
+        self.ref_mel = {k: v.cpu() for k, v in self.ref_mel.items()}
         # Load 8 diverse real studio target reference samples per speaker (for rich listening + selectable mel prompts!)
         self.target_ref_bank: dict[str, list[dict[str, Any]]] = {}
         bench_root = Path("/home/z/voicepaw2/data/bench_local/wavs")
@@ -129,8 +133,10 @@ class LocalStudioEngine:
         # Pre-extract source clips once (34j_2026 1..5, 34j_2023 1..3, Neuvillette, Dainsleif)
         self.clips: dict[str, dict[str, Any]] = {}
         self._prepare_clips()
+        self.mel_ext.to("cpu")
+        free_gpu()
         SAVED_TAKES_DIR.mkdir(parents=True, exist_ok=True)
-        print(f"[Studio] Ready! {len(self.clips)} source clips pre-extracted on GPU.", flush=True)
+        print(f"[Studio] Ready! {len(self.clips)} source clips pre-extracted (idle VRAM offloaded to CPU).", flush=True)
 
     def _prepare_clips(self) -> None:
         tok = hf_token()
@@ -251,16 +257,17 @@ class LocalStudioEngine:
             return self._legacy_net
         self._legacy_net = None
         free_gpu()
+        cpu = torch.device("cpu")
         if enc in ("expv4_cont_specialist", "crazy_franken_kotoba_knn", "crazy_viterbi_utau_kotoba", "crazy_franken_mel_sdedit", "crazy_coarse_to_fine_ode") and tgt in ("Nahida", "Furina"):
             p = self.ck["v4"] / f"{tgt.lower()}_specialist_168m.pt"
-            net, _ = _load_vib_vc(p, self.dev)
+            net, _ = _load_vib_vc(p, cpu)
         elif enc in ("expv4_cont_base", "crazy_neg_prompt_cfg"):
-            net, _ = _load_vib_vc(self.ck["v4"] / "massive_base_95spk.pt", self.dev)
+            net, _ = _load_vib_vc(self.ck["v4"] / "massive_base_95spk.pt", cpu)
         elif enc == "expv5_fsq1000_base":
-            net, _ = _load_discrete_vc(self.ck["v5"] / "fsq1000_25hz_base.pt", self.dev)
+            net, _ = _load_discrete_vc(self.ck["v5"] / "fsq1000_25hz_base.pt", cpu)
         else:
-            net, _ = _load_vib_vc(self.ck["v4"] / "massive_base_95spk.pt", self.dev)
-        net.eval()
+            net, _ = _load_vib_vc(self.ck["v4"] / "massive_base_95spk.pt", cpu)
+        net = net.eval().to(dtype=torch.bfloat16)
         self._legacy_key = key
         self._legacy_net = net
         return net
@@ -339,7 +346,7 @@ class LocalStudioEngine:
         tempo = float(params.get("tempo_scale", 1.0))
         steps = int(params.get("steps", 16))
         ref_idx = params.get("ref_idx", None)
-        ref_mel_u = self.ref_mel[tgt]
+        ref_mel_u = self.ref_mel[tgt].to(self.dev)
         if ref_idx is not None and tgt in self.target_ref_bank:
             bank = self.target_ref_bank[tgt]
             ri = int(ref_idx)
@@ -368,13 +375,18 @@ class LocalStudioEngine:
                 f0_t = torch.from_numpy(f0_u).view(1, 1, nf).to(self.dev)
                 uv_t = torch.from_numpy(uv_u).view(1, 1, nf).to(self.dev)
                 sid = torch.tensor([int(self.spk_name_to_id[tgt])], device=self.dev, dtype=torch.long)
-                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
-                    cc, _ = self.phon_net.encode_phonemes(p_u, c_u)
-                    mel_n = self.phon_net.sample_mel_norm(
-                        c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t),
-                        speaker_id=sid, ref_mel_norm=ref_mel_u,
-                        steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
-                    )
+                try:
+                    self.phon_net.to(self.dev)
+                    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
+                        cc, _ = self.phon_net.encode_phonemes(p_u, c_u)
+                        mel_n = self.phon_net.sample_mel_norm(
+                            c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t),
+                            speaker_id=sid, ref_mel_norm=ref_mel_u,
+                            steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
+                        )
+                finally:
+                    self.phon_net.to("cpu")
+                    free_gpu()
             elif enc.startswith("crazy_"):
                 st = self._get_franken_stitch(clip_id, tgt) if ("franken" in enc or "viterbi" in enc or "coarse" in enc) else None
                 net = self._get_legacy_net(enc, tgt)
@@ -395,25 +407,30 @@ class LocalStudioEngine:
                 f0_t = torch.from_numpy(f0_u).view(1, 1, nf).to(self.dev)
                 uv_t = torch.from_numpy(uv_u).view(1, 1, nf).to(self.dev)
                 sid = torch.tensor([int(self.spk_name_to_id[tgt])], device=self.dev, dtype=torch.long)
-                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
-                    if enc == "crazy_franken_kotoba_knn":
-                        cc, _ = net.purify_content(_stretch(st["c_knn"].to(self.dev)))
-                        mel_n = net.sample_mel_norm(c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t), speaker_id=sid, ref_mel_norm=ref_mel_u, steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42)
-                    elif enc == "crazy_viterbi_utau_kotoba":
-                        cc, _ = net.purify_content(_stretch(st["c_viterbi"].to(self.dev)))
-                        mel_n = net.sample_mel_norm(c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t), speaker_id=sid, ref_mel_norm=ref_mel_u, steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42)
-                    elif enc == "crazy_franken_mel_sdedit":
-                        cc, _ = net.purify_content(_stretch(st["c_viterbi"].to(self.dev)))
-                        m_init = _stretch(st["mel_viterbi"].to(self.dev))
-                        mel_n = sample_sdedit_mel(net, mel_init_norm=m_init, c_clean=cc, f0=f0_t, uv=uv_t, speaker_id=sid, ref_mel_norm=ref_mel_u, t_start=0.40, steps=steps, cfg_scale=1.6, seed=42)
-                    elif enc == "crazy_coarse_to_fine_ode":
-                        cc_c, _ = net.purify_content(_stretch(st["c_knn"].to(self.dev)))
-                        cc_f, _ = net.purify_content(c_raw_u)
-                        mel_n = sample_coarse_to_fine_swap(net, c_clean_coarse=cc_c, c_clean_fine=cc_f, f0=f0_t, uv=uv_t, speaker_id=sid, ref_mel_norm=ref_mel_u, swap_t=0.50, steps=steps, cfg_scale=1.6, seed=42)
-                    elif enc == "crazy_neg_prompt_cfg":
-                        cc, _ = net.purify_content(c_raw_u)
-                        sid_neg = torch.tensor([int(self.spk_name_to_id["Neuvillette"])], device=self.dev, dtype=torch.long)
-                        mel_n = sample_negative_prompt_cfg(net, c_clean_pos=cc, c_clean_neg=cc, f0=f0_t, uv=uv_t, pos_speaker_id=sid, neg_speaker_id=sid_neg, ref_mel_pos=ref_mel_u, ref_mel_neg=None, steps=steps, cfg_scale=1.6, neg_scale=0.55, seed=42)
+                try:
+                    net.to(self.dev)
+                    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
+                        if enc == "crazy_franken_kotoba_knn":
+                            cc, _ = net.purify_content(_stretch(st["c_knn"].to(self.dev)))
+                            mel_n = net.sample_mel_norm(c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t), speaker_id=sid, ref_mel_norm=ref_mel_u, steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42)
+                        elif enc == "crazy_viterbi_utau_kotoba":
+                            cc, _ = net.purify_content(_stretch(st["c_viterbi"].to(self.dev)))
+                            mel_n = net.sample_mel_norm(c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t), speaker_id=sid, ref_mel_norm=ref_mel_u, steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42)
+                        elif enc == "crazy_franken_mel_sdedit":
+                            cc, _ = net.purify_content(_stretch(st["c_viterbi"].to(self.dev)))
+                            m_init = _stretch(st["mel_viterbi"].to(self.dev))
+                            mel_n = sample_sdedit_mel(net, mel_init_norm=m_init, c_clean=cc, f0=f0_t, uv=uv_t, speaker_id=sid, ref_mel_norm=ref_mel_u, t_start=0.40, steps=steps, cfg_scale=1.6, seed=42)
+                        elif enc == "crazy_coarse_to_fine_ode":
+                            cc_c, _ = net.purify_content(_stretch(st["c_knn"].to(self.dev)))
+                            cc_f, _ = net.purify_content(c_raw_u)
+                            mel_n = sample_coarse_to_fine_swap(net, c_clean_coarse=cc_c, c_clean_fine=cc_f, f0=f0_t, uv=uv_t, speaker_id=sid, ref_mel_norm=ref_mel_u, swap_t=0.50, steps=steps, cfg_scale=1.6, seed=42)
+                        elif enc == "crazy_neg_prompt_cfg":
+                            cc, _ = net.purify_content(c_raw_u)
+                            sid_neg = torch.tensor([int(self.spk_name_to_id["Neuvillette"])], device=self.dev, dtype=torch.long)
+                            mel_n = sample_negative_prompt_cfg(net, c_clean_pos=cc, c_clean_neg=cc, f0=f0_t, uv=uv_t, pos_speaker_id=sid, neg_speaker_id=sid_neg, ref_mel_pos=ref_mel_u, ref_mel_neg=None, steps=steps, cfg_scale=1.6, neg_scale=0.55, seed=42)
+                finally:
+                    net.to("cpu")
+                    free_gpu()
             else:
                 net = self._get_legacy_net(enc, tgt)
                 c_u = cl["c_t"].to(self.dev)
@@ -428,17 +445,31 @@ class LocalStudioEngine:
                 f0_t = torch.from_numpy(f0_u).view(1, 1, nf).to(self.dev)
                 uv_t = torch.from_numpy(uv_u).view(1, 1, nf).to(self.dev)
                 sid = torch.tensor([int(self.spk_name_to_id[tgt])], device=self.dev, dtype=torch.long)
-                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
-                    cc, _ = net.purify_content(c_u)
-                    mel_n = net.sample_mel_norm(
-                        c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t),
-                        speaker_id=sid, ref_mel_norm=ref_mel_u,
-                        steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
-                    )
+                try:
+                    net.to(self.dev)
+                    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self.dev.type == "cuda")):
+                        cc, _ = net.purify_content(c_u)
+                        mel_n = net.sample_mel_norm(
+                            c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t),
+                            speaker_id=sid, ref_mel_norm=ref_mel_u,
+                            steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
+                        )
+                finally:
+                    net.to("cpu")
+                    free_gpu()
 
-            mel_hat = mel_n.float() * self.mel_std + self.mel_mean
-            with torch.no_grad():
-                wav = self.vocoder(mel_hat).squeeze().detach().cpu().numpy().astype(np.float32)
+            mel_hat = (mel_n.float() * self.mel_std + self.mel_mean).detach()
+            del mel_n
+            try:
+                if self.vocoder._model is not None:
+                    self.vocoder._model.to(self.dev)
+                with torch.no_grad():
+                    wav = self.vocoder(mel_hat).squeeze().detach().cpu().numpy().astype(np.float32)
+            finally:
+                if self.vocoder._model is not None:
+                    self.vocoder._model.to("cpu")
+                del mel_hat
+                free_gpu()
             dt = time.perf_counter() - t0
             return wav_to_bytes(wav), dt
 
@@ -486,9 +517,10 @@ STUDIO_HTML = r"""<!doctype html>
   .chip { background: #0f172a; color: #cbd5e1; border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer; font-weight: 600; }
   .chip.active { background: #059669; border-color: #34d399; color: #fff; }
   .fig-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 12px; margin-top: 10px; }
+  .fig-grid-wide { display: grid; grid-template-columns: 1fr; gap: 14px; margin-top: 10px; }
   .fig-card { background: #0b1120; border: 1px solid var(--border); border-radius: 9px; padding: 12px; }
-  .fig-card h4 { margin: 0 0 6px; font-size: 13px; color: #38bdf8; }
-  .fig-card .desc { font-size: 12px; color: #cbd5e1; margin-top: 6px; }
+  .fig-card h4 { margin: 0 0 6px; font-size: 13.5px; color: #38bdf8; }
+  .fig-card .desc { font-size: 12px; color: #cbd5e1; margin-top: 8px; line-height: 1.5; }
   .fig-card svg { width: 100%; height: auto; display: block; border-radius: 6px; background: #0f172a; }
 </style>
 </head>
@@ -571,7 +603,7 @@ STUDIO_HTML = r"""<!doctype html>
 
   <!-- Live Active Encoder + Active F0 Method Visual Diagram Strip -->
   <div class="row" id="activeFigStrip" style="margin-bottom:14px;">
-    <div class="fig-card" style="flex:1; min-width:320px;" id="activeEncFig"></div>
+    <div class="fig-card" style="flex:1.85; min-width:520px;" id="activeEncFig"></div>
     <div class="fig-card" style="flex:1; min-width:320px;" id="activeF0Fig"></div>
   </div>
 
@@ -662,8 +694,8 @@ STUDIO_HTML = r"""<!doctype html>
 <!-- ================= TAB 4: ALL MODEL & F0 FIGURES (CHEAT-SHEET) ================= -->
 <div id="tab_figs" class="panel">
   <div class="card" style="margin-bottom:14px;">
-    <b>All Anti-Male Encoder Architectures (Visual Cheat-Sheet)</b>
-    <div id="allEncFigs" class="fig-grid"></div>
+    <b>All Anti-Male Encoder &amp; ODE Architectures (Exact Tensor Dimensions, Frame Rates &amp; Submodels)</b>
+    <div id="allEncFigs" class="fig-grid-wide"></div>
   </div>
   <div class="card" style="margin-bottom:14px;">
     <b>All F0 Conversion Methods &amp; Physics Formulas (Visual Cheat-Sheet)</b>
@@ -753,138 +785,280 @@ function getParams() {
   };
 }
 
-// ===== VISUAL MODEL & F0 ARCHITECTURE FIGURES (INLINE SVG) =====
-function boxSvg(nodes, subtitle) {
-  const w = 540, h = 92;
-  const n = nodes.length;
-  const gap = 14;
-  const bw = Math.floor((w - 20 - gap * (n - 1)) / n);
+// ===== VISUAL MODEL & F0 ARCHITECTURE FIGURES (FULL MULTI-ROW SCHEMATICS WITH EXACT TENSOR SHAPES!) =====
+function escXml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function archSvg(spec) {
+  // Full 2-row engineering pipeline schematic:
+  // Row 1 (y=16..106): Encoder / Feature-Firewall / Retrieval chain (5..6 nodes, exact shapes on every arrow!)
+  // Row 2 (y=138..224): Shared 176M U-ViT Flow-Matching + Side Conditioning (F0, RMS=0, RefMel, SpkEmb) + BigVGAN-v2!
+  // Footer (y=242..294): Exact math / ODE formula + information firewall notes
+  const W = 980, H = 296;
+  const r1 = spec.row1 || [];
+  const r2 = spec.row2 || [
+    {t:'c_proj (Conv1d)', s:'1280→768 (k1,k3)', s2:'frame_cond [1,T,768]', bg:'#1e3a5f', bd:'#38bdf8', out:'sum + F0'},
+    {t:'Side Cond Bus', s:'F0+UV: 2→384→768', s2:'RMS=0 (BLOCKED!)', bg:'#0f3d2e', bd:'#10b981', out:'[1,T,768]'},
+    {t:'RefMel & SpkEmb', s:'Ref [1,100,≤320]→[≤40,768]', s2:'Spk(256→768)+t(768)', bg:'#312e81', bd:'#818cf8', out:'XAttn+AdaLN'},
+    {t:'12L U-ViT (176M)', s:'d=768, 12h, skip i↔11-i', s2:'x_t [1,100,T]→v [1,100,T]', bg:'#3b1f5c', bd:'#a855f7', out:'16-step Heun'},
+    {t:'BigVGAN-v2 24k', s:'mel_hat [1,100,T]', s2:'256× upsample → wav', bg:'#1e293b', bd:'#64748b', out:''},
+  ];
   let els = '';
-  nodes.forEach((nd, i) => {
-    const x = 10 + i * (bw + gap);
-    els += `<rect x="${x}" y="14" width="${bw}" height="46" rx="7" fill="${nd.bg}" stroke="${nd.bd}" stroke-width="1.5"/>`;
-    els += `<text x="${x + bw/2}" y="33" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle">${nd.t}</text>`;
-    els += `<text x="${x + bw/2}" y="49" fill="#cbd5e1" font-size="9" text-anchor="middle">${nd.s}</text>`;
-    if (i < n - 1) {
-      const ax = x + bw + 2, bx = x + bw + gap - 2;
-      els += `<line x1="${ax}" y1="37" x2="${bx}" y2="37" stroke="#94a3b8" stroke-width="1.6"/>`;
-      els += `<polygon points="${bx},37 ${bx-5},33 ${bx-5},41" fill="#94a3b8"/>`;
-    }
-  });
-  els += `<text x="10" y="79" fill="#94a3b8" font-size="10">${subtitle}</text>`;
-  return `<svg viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg">${els}</svg>`;
+
+  const drawRow = (nodes, yTop, rowLabel, labelColor) => {
+    const n = nodes.length;
+    const xStart = 12, xEnd = W - 12;
+    const gap = 58;
+    const bw = Math.floor((xEnd - xStart - gap * (n - 1)) / n);
+    const bh = 68;
+    els += `<text x="14" y="${yTop - 5}" fill="${labelColor}" font-size="9.5" font-weight="700">${escXml(rowLabel)}</text>`;
+    nodes.forEach((nd, i) => {
+      const x = xStart + i * (bw + gap);
+      const dash = nd.dashed ? ' stroke-dasharray="4,3"' : '';
+      els += `<rect x="${x}" y="${yTop}" width="${bw}" height="${bh}" rx="7" fill="${nd.bg}" stroke="${nd.bd}" stroke-width="1.6"${dash}/>`;
+      els += `<text x="${x + bw/2}" y="${yTop + 18}" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle">${escXml(nd.t)}</text>`;
+      els += `<text x="${x + bw/2}" y="${yTop + 36}" fill="#cbd5e1" font-size="8.8" text-anchor="middle">${escXml(nd.s || '')}</text>`;
+      if (nd.s2) {
+        els += `<text x="${x + bw/2}" y="${yTop + 53}" fill="${nd.s2c || '#93c5fd'}" font-size="8.5" font-weight="600" text-anchor="middle">${escXml(nd.s2)}</text>`;
+      }
+      if (i < n - 1) {
+        const ax = x + bw + 2, bx = x + bw + gap - 2, my = yTop + bh / 2;
+        const ac = nd.ac || '#94a3b8';
+        const adash = nd.adash ? ' stroke-dasharray="4,2"' : '';
+        els += `<line x1="${ax}" y1="${my}" x2="${bx}" y2="${my}" stroke="${ac}" stroke-width="1.8"${adash}/>`;
+        els += `<polygon points="${bx},${my} ${bx-6},${my-4} ${bx-6},${my+4}" fill="${ac}"/>`;
+        if (nd.out) {
+          els += `<text x="${(ax+bx)/2}" y="${my - 7}" fill="${ac}" font-size="8.2" font-weight="700" text-anchor="middle">${escXml(nd.out)}</text>`;
+        }
+        if (nd.out2) {
+          els += `<text x="${(ax+bx)/2}" y="${my + 13}" fill="#94a3b8" font-size="7.8" text-anchor="middle">${escXml(nd.out2)}</text>`;
+        }
+      }
+    });
+    return {bw, gap, xStart, bh};
+  };
+
+  drawRow(r1, 22, spec.row1Title || 'STAGE 1 — CONTENT EXTRACTION & SPEAKER-INFORMATION FIREWALL (93.75 Hz = hop 256 @ 24 kHz)', '#38bdf8');
+  // Connector arrow from end of Row 1 down to start of Row 2!
+  const midY = 111;
+  els += `<path d="M ${W - 70} 90 L ${W - 70} ${midY} L 76 ${midY} L 76 136" fill="none" stroke="${spec.bridgeColor || '#34d399'}" stroke-width="2" stroke-dasharray="5,3"/>`;
+  els += `<polygon points="76,138 72,130 80,130" fill="${spec.bridgeColor || '#34d399'}"/>`;
+  els += `<rect x="330" y="101" width="320" height="19" rx="4" fill="#0f172a" stroke="${spec.bridgeColor || '#34d399'}" stroke-width="1"/>`;
+  els += `<text x="490" y="114" fill="${spec.bridgeColor || '#34d399'}" font-size="9.5" font-weight="700" text-anchor="middle">${escXml(spec.bridgeLabel || 'c_clean [1, 1280, T @ 93.75 Hz]  →  Decoder')}</text>`;
+
+  drawRow(r2, 138, spec.row2Title || 'STAGE 2 — ZERO-RMS 176M FLOW-MATCHING U-ViT DECODER & BIGVGAN-V2 VOCODER', '#c084fc');
+
+  // Footer box with exact equations & firewall breakdown
+  els += `<rect x="12" y="218" width="${W - 24}" height="68" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>`;
+  els += `<text x="22" y="236" fill="#fde68a" font-size="10" font-weight="700">Math / Tensor Contract: ${escXml(spec.formula || '')}</text>`;
+  els += `<text x="22" y="255" fill="#a7f3d0" font-size="9.5">Passed → ${escXml(spec.passed || '')}</text>`;
+  els += `<text x="22" y="274" fill="#fca5a5" font-size="9.5">Blocked / Trade-off → ${escXml(spec.blocked || '')}</text>`;
+
+  return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">${els}</svg>`;
 }
 
 const ENC_SPECS = {
   expv6_pure_phon_lora: {
-    title: 'exp_v6 Pure-Phoneme Firewall + 1.4MB Source LoRA',
-    svg: boxSvg([
-      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
-      {t:'E_phon + LoRA', s:'46-cls + 1.4MB', bg:'#0f3d2e', bd:'#10b981'},
-      {t:'Top-4 Simplex', s:'tau=0.5 FIREWALL', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'Hard 46-class Japanese phoneme + <breath> firewall. 0% continuous male timbre bypass; LoRA tunes pronunciation to your voice.'),
-    desc: 'Best clean anti-male separation + exact Japanese phonetics (N vs R fixed). Target decoder trained on 100% real studio anime clips.',
+    title: 'exp_v6 Pure-Phoneme Firewall + 1.4MB Source LoRA (46-Class Hard Bottleneck)',
+    svg: archSvg({
+      row1: [
+        {t:'Source Audio', s:'24kHz → 16kHz', s2:'wav [1, 24000·s]', bg:'#1e293b', bd:'#475569', out:'16kHz', out2:'resampled'},
+        {t:'Kotoba-Whisper v2', s:'Frozen 168M Enc', s2:'interp→93.75Hz', bg:'#1e293b', bd:'#64748b', out:'[1,1280,T]', out2:'RMSNorm'},
+        {t:'E_phon + Source LoRA', s:'6× Conformer d=512, 8h', s2:'+50 LoRA r=16 (1.4MB)', bg:'#064e3b', bd:'#10b981', out:'[1,46,T]', out2:'logits', ac:'#34d399'},
+        {t:'Top-4 Simplex Gate', s:'softmax(logits / 0.5)', s2:'44 phon+<sil>+<br>', bg:'#0f3d2e', bd:'#34d399', out:'p_tilde', out2:'[1,46,T]', ac:'#34d399'},
+        {t:'phon_proj (Conv1d)', s:'46→768 (k=5) → SiLU', s2:'768→1280 (k=3) + Norm', bg:'#1e3a5f', bd:'#38bdf8', out:'', ac:'#38bdf8'},
+      ],
+      bridgeLabel: 'c_clean [1, 1280, T]  (100% reconstructed from 46-d simplex — ZERO raw Kotoba bypass!)',
+      bridgeColor: '#34d399',
+      formula: 'p_tilde = Top4(softmax(E_phon(c_raw; W + B·A) / 0.5)) ∈ Δ^45  |  c_clean = RMSNorm(Conv(46→768→1280)(p_tilde))',
+      passed: 'Exact Japanese 44 phonemes + <sil> + <breath> probabilities (97.6% Genshin acc + 34j LoRA fixes /n/ vs /r/ & plosives).',
+      blocked: '100% of continuous 1280-d male vocal-tract formants & chest resonance are erased at the 46-class simplex wall. Source RMS = 0.',
+    }),
+    desc: 'Strictest anti-male information firewall: zero continuous skip from male Kotoba. Source LoRA (1.4 MB) adapts only E_phon to your pronunciation while keeping the 176M U-ViT trained on 100% real studio target voices.',
   },
   expv6_phon_fsq4_lora: {
-    title: 'exp_v6 Phoneme Firewall + 4-bit FSQ Prosody + Source LoRA',
-    svg: boxSvg([
-      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
-      {t:'E_phon+LoRA', s:'Top-4 46-cls', bg:'#0f3d2e', bd:'#10b981'},
-      {t:'+ 4-bit FSQ', s:'16 codes 23Hz', bg:'#4c1d3d', bd:'#f472b6'},
-      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'Adds ultra-tight 4-bit (16-code, 50% dropout, GRL) prosody branch on top of 46-class phonemes for extra expressiveness.'),
-    desc: 'Highest objective Sim Tgt (0.805 on 34j_2026) & lowest CER (11.1% / 18.7% on 34j_2023) in controlled lab.',
+    title: 'exp_v6 Phoneme Firewall + 4-bit (16-Code) FSQ Prosody Side-Branch + Source LoRA',
+    svg: archSvg({
+      row1: [
+        {t:'Kotoba-Whisper v2', s:'Frozen 168M Enc', s2:'c_raw [1,1280,T]', bg:'#1e293b', bd:'#64748b', out:'split ×2', out2:'[1,1280,T]'},
+        {t:'Branch A: E_phon+LoRA', s:'6L Conformer d=512', s2:'→ Top-4 p_tilde [1,46,T]', bg:'#064e3b', bd:'#10b981', out:'[1,46,T]', out2:'phon_proj', ac:'#34d399'},
+        {t:'Branch B: 4-bit FSQ', s:'Conv 1280→256 (s2×2)', s2:'4 dims ∈ {-1,+1} @23.4Hz', bg:'#4c1d3d', bd:'#f472b6', out:'16 codes', out2:'4 bits/43ms', ac:'#f472b6'},
+        {t:'FSQ Decoder + Sum', s:'Conv 4→256→1280', s2:'lin-up + zero-init + 50%drop', bg:'#4c1d3d', bd:'#f472b6', out:'h_A + h_B', out2:'RMSNorm', ac:'#38bdf8'},
+        {t:'c_clean Out', s:'Phoneme + 4-bit Nuance', s2:'[1, 1280, T @ 93.75Hz]', bg:'#1e3a5f', bd:'#38bdf8', out:''},
+      ],
+      bridgeLabel: 'c_clean = RMSNorm(phon_proj(p_tilde [1,46,T]) + fsq4_dec(z_q [1,4,T/4]))  →  [1, 1280, T]',
+      bridgeColor: '#f472b6',
+      formula: 'z_q = sign(tanh(Conv_s4(c_raw))) ∈ {-1,+1}^4 (16 discrete codes @ 23.4 Hz, 4× slower than mel)  |  Trained w/ 50% branch dropout + GRL',
+      passed: '46-class phonemes + 4 bits per 43ms of non-phonemic speaking texture (whisper, emphasis, breathiness, laugh).',
+      blocked: 'High-dim male formants cannot fit in 4 bits @ 23 Hz (and GRL + male-ify KL punish any speaker cue). Slight leak possible vs Pure-Phoneme.',
+    }),
+    desc: 'Best overall exp_v6 controlled-lab balance (Sim Tgt 0.805 on 34j_2026, CER 12.9% / 18.7%): keeps phonemic precision while adding subtle 4-bit speaking nuance.',
   },
   expv6_pure_phon_joint: {
-    title: 'exp_v6 Pure-Phoneme + Joint 2023↔2026 DTW Source LoRA',
-    svg: boxSvg([
-      {t:'Kotoba-v2', s:'2023 or 2026', bg:'#1e293b', bd:'#475569'},
-      {t:'Joint DTW LoRA', s:'2023↔2026 KL', bg:'#0f3d2e', bd:'#34d399'},
-      {t:'Top-4 Simplex', s:'46-cls + <br>', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'Trained jointly on both your low (2023) & womanly (2026) takes with phoneme-synchronous KL invariance.'),
-    desc: 'Forces identical phoneme posteriors whether you speak low (2023) or womanly (2026). Great for low-voice robustness.',
+    title: 'exp_v6 Pure-Phoneme Firewall + Joint 2023↔2026 DTW-Aligned Source LoRA',
+    svg: archSvg({
+      row1: [
+        {t:'34j_2023 OR 34j_2026', s:'Low OR Womanly Take', s2:'wav [1, 24000·s]', bg:'#1e293b', bd:'#475569', out:'Kotoba-v2', out2:'[1,1280,T]'},
+        {t:'E_phon + Joint LoRA', s:'6L Conformer d=512', s2:'Trained on 2023+2026', bg:'#064e3b', bd:'#34d399', out:'DTW KL', out2:'mode-inv', ac:'#34d399'},
+        {t:'Top-4 Simplex Gate', s:'Same p_tilde for both', s2:'2023 & 2026 voices!', bg:'#0f3d2e', bd:'#10b981', out:'[1,46,T]', out2:'46 classes', ac:'#34d399'},
+        {t:'phon_proj (Conv1d)', s:'46→768→1280 + Norm', s2:'c_clean [1,1280,T]', bg:'#1e3a5f', bd:'#38bdf8', out:''},
+      ],
+      bridgeLabel: 'c_clean [1, 1280, T]  — Mode-invariant across your 2023 low voice & 2026 womanly voice!',
+      bridgeColor: '#34d399',
+      formula: 'L_joint = L_CTC(2023) + L_CTC(2026) + λ·KL(p_2023(t) || p_2026(DTW(t))) + L_Genshin_replay',
+      passed: 'Consistent Japanese phoneme posteriors regardless of whether you speak in your natural deep voice (2023) or womanly voice (2026).',
+      blocked: 'Zero continuous Kotoba bypass; zero source RMS. Slightly softer than mode-specific LoRA on extreme 2026 quirks.',
+    }),
+    desc: 'Uses phoneme-synchronous DTW alignment between your parallel 2023 & 2026 JVS takes to force identical phoneme predictions across vocal modes.',
   },
   expv6_pure_phon_zeroshot: {
-    title: 'exp_v6 Pure-Phoneme Firewall (Zero-Shot, No LoRA)',
-    svg: boxSvg([
-      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
-      {t:'Base E_phon', s:'97.6% Genshin', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'Top-4 Simplex', s:'tau=0.5', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'Pure speaker-free zero-shot baseline trained on 58,862 Genshin clips without any 34j adaptation.'),
-    desc: 'Works on any unseen speaker (Neuvillette, Dainsleif, you) out of the box with zero fine-tuning.',
+    title: 'exp_v6 Pure-Phoneme Firewall (Zero-Shot Base E_phon — No Source LoRA)',
+    svg: archSvg({
+      row1: [
+        {t:'Any Speaker Audio', s:'Unseen Male / Female', s2:'wav [1, 24000·s]', bg:'#1e293b', bd:'#475569', out:'Kotoba-v2', out2:'[1,1280,T]'},
+        {t:'Base E_phon (41MB)', s:'6L Conformer d=512, 8h', s2:'97.6% on 97 Genshin', bg:'#1e3a5f', bd:'#38bdf8', out:'[1,46,T]', out2:'no LoRA', ac:'#38bdf8'},
+        {t:'Top-4 Simplex Gate', s:'τ=0.5, top_k=4', s2:'p_tilde [1,46,T]', bg:'#0f3d2e', bd:'#10b981', out:'[1,46,T]', out2:'46 classes', ac:'#34d399'},
+        {t:'phon_proj (Conv1d)', s:'46→768→1280 + Norm', s2:'c_clean [1,1280,T]', bg:'#1e3a5f', bd:'#38bdf8', out:''},
+      ],
+      bridgeLabel: 'c_clean [1, 1280, T]  — Pure zero-shot speaker-free phoneme stream',
+      bridgeColor: '#38bdf8',
+      formula: 'Trained on 58,862 Genshin clips (Viterbi CTC + WORLD deep-male-ify KL + 97-spk GRL); ZERO 34j fine-tuning.',
+      passed: 'Universal zero-shot Japanese phonemes + <breath> for any unseen speaker (Neuvillette, Dainsleif, you).',
+      blocked: 'All continuous male timbre blocked. Without 1.4MB Source LoRA, mic/accent mismatch can cause slightly higher CER on personal speech.',
+    }),
+    desc: 'Zero-shot reference baseline showing how much the 1.4 MB 1-to-1 Source LoRA sharpens pronunciation on your own voice.',
   },
   expv4_cont_specialist: {
-    title: 'exp_v4 Continuous VIB-DeMasc Specialist (Legacy Baseline)',
-    svg: boxSvg([
-      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
-      {t:'192-d VIB', s:'+0.4·skip LEAK', bg:'#5c2b16', bd:'#f97316'},
-      {t:'176M Spec', s:'Real Nahida', bg:'#3b1f5c', bd:'#a855f7'},
-      {t:'BigVGAN-v2', s:'24kHz 100-mel', bg:'#1e293b', bd:'#475569'},
-    ], 'Wide 192-d continuous bottleneck + 0.4 residual skip: crisp pronunciation, but leaks continuous male formant/timbre cues.'),
-    desc: 'Reference baseline showing how much extra male-timbre suppression exp_v6 achieves.',
+    title: 'exp_v4 Continuous VIB-DeMasc Specialist (192-d Bottleneck + Residual Skip Leak)',
+    svg: archSvg({
+      row1: [
+        {t:'Kotoba-Whisper v2', s:'Frozen 168M Enc', s2:'c_raw [1,1280,T]', bg:'#1e293b', bd:'#64748b', out:'[1,1280,T]', out2:'93.75Hz'},
+        {t:'VIB Down (Conv1d)', s:'1280→192 (k1)→192 (k3)', s2:'RMSNorm(192) + N(0,0.12)', bg:'#5c2b16', bd:'#f97316', out:'z [1,192,T]', out2:'continuous', ac:'#fb923c'},
+        {t:'VIB Up (Conv1d)', s:'SiLU → 192→1280 (k1)', s2:'[1,1280,T]', bg:'#5c2b16', bd:'#f97316', out:'sum', out2:'+res·c_raw', ac:'#f87171', adash:true},
+        {t:'Residual Skip LEAK!', s:'c_clean = Norm(up + α·c_raw)', s2:'α ≈ 0.25–0.40 RAW SKIP', bg:'#7f1d1d', bd:'#ef4444', dashed:true, out:'[1,1280,T]', out2:'has male bias', ac:'#f87171'},
+        {t:'Target Specialist U-ViT', s:'Fine-tuned on 100%', s2:'Real Target Studio Clips', bg:'#3b1f5c', bd:'#a855f7', out:''},
+      ],
+      bridgeLabel: 'c_clean [1, 1280, T]  — High acoustic fidelity, BUT 192-d continuous + raw skip leaks male vocal-tract cues!',
+      bridgeColor: '#f97316',
+      formula: 'c_clean = RMSNorm(Conv(192→1280)(VIB(c_raw)) + res_scale · c_raw)  |  Trained w/ WORLD pitch-shift invariance + 97-spk GRL',
+      passed: 'Full continuous coarticulation, consonant bursts, and subtle nuances (crisp pronunciation).',
+      blocked: 'Residual skip + 192-d continuous floats still smuggle male formant spacing & breathy chest timbre into the U-ViT (Anti-Male +0.596).',
+    }),
+    desc: 'Our exp_v4 continuous specialist (fine-tuned 176M U-ViT on real Nahida/Furina studio clips). Great decoder weights — which is why feeding it 100% real-Nahida stitched Kotoba in our Crazy Ideas Lab works so amazingly!',
   },
   expv5_fsq1000_base: {
-    title: 'exp_v5 Hard FSQ-1000 25Hz (Unsupervised Legacy Baseline)',
-    svg: boxSvg([
-      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
-      {t:'FSQ [8,5,5,5]', s:'1000 codes 25Hz', bg:'#5c1c1c', bd:'#ef4444'},
-      {t:'No Phoneme Sup', s:'N ≈ R bug!', bg:'#5c1c1c', bd:'#ef4444'},
-      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'Zero-residual discrete bottleneck, but unsupervised Euclidean distance conflated Japanese /nʲ/ (ニュ) with /ɾʲ/ (リュ).'),
-    desc: 'Kept as controlled comparison proving why supervised phonemic distance in exp_v6 cuts CER in half.',
+    title: 'exp_v5 Hard FSQ-1000 Unsupervised Bottleneck (Zero-Skip Discrete, N≈R Bug)',
+    svg: archSvg({
+      row1: [
+        {t:'Kotoba-Whisper v2', s:'Frozen 168M Enc', s2:'c_raw [1,1280,T]', bg:'#1e293b', bd:'#64748b', out:'[1,1280,T]', out2:'93.75Hz'},
+        {t:'FSQ Enc (Stride 2)', s:'Conv 1280→384 (s2)→384', s2:'→ 4 scalar dims @46.9Hz', bg:'#5c1c1c', bd:'#ef4444', out:'[1,4,T/2]', out2:'46.9Hz', ac:'#f87171'},
+        {t:'Hard FSQ [8,5,5,5]', s:'1,000 discrete codes', s2:'9.97 bits/frame, NO SKIP', bg:'#7f1d1d', bd:'#ef4444', out:'q [1,4,T/2]', out2:'unsupervised', ac:'#f87171'},
+        {t:'FSQ Dec + Upsample', s:'Conv 4→384→384→1280', s2:'lin-interp → [1,1280,T]', bg:'#5c1c1c', bd:'#ef4444', out:''},
+      ],
+      bridgeLabel: 'c_clean [1, 1280, T]  — Zero continuous leak, BUT unsupervised quantization conflated Japanese /nʲ/ (ニュ) with /ɾʲ/ (リュ)!',
+      bridgeColor: '#ef4444',
+      formula: 'z_q = Round_STE(tanh(z) · [8,5,5,5]/2)  (1,000 codes, NO phoneme supervision, NO residual skip)',
+      passed: 'Coarse acoustic clusters without continuous male timbre.',
+      blocked: 'Continuous male timbre blocked, BUT unsupervised Euclidean distance in Kotoba space collapsed distinct Japanese consonants (CER ~29%).',
+    }),
+    desc: 'Legacy exp_v5 ablation proving WHY unsupervised discretization breaks Japanese consonants — motivating supervised 46-class phonemes in exp_v6 and phoneme-gated retrieval in the Crazy Lab.',
   },
   crazy_franken_kotoba_knn: {
-    title: '★ CRAZY: Franken-Target kNN (Phoneme+Triphone+Delta Gated)',
-    svg: boxSvg([
-      {t:'LoRA E_phon', s:'Hard 46-cls Gate', bg:'#064e3b', bd:'#10b981'},
-      {t:'220-Clip Bank', s:'156k Real Frames', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'Triphone+Δ kNN', s:'Top-8 Real Target', bg:'#4a1d6a', bd:'#c084fc'},
-      {t:'Specialist U-ViT', s:'100% Target Vecs', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'ZERO male Kotoba enters the decoder! Speaker-invariant [c(t±3)-c(t)] + hard phoneme gate stops /n/↔/r/ confusion (13.2% CER!).'),
-    desc: 'Every single 1280-d input vector literally came from a real studio recording of the target speaker. Zero training!',
+    title: '★ CRAZY #1: Franken-Target kNN (Phoneme + Triphone + Speaker-Invariant Δ Stitching)',
+    svg: archSvg({
+      row1: [
+        {t:'Source Kotoba + E_phon', s:'c_src [1,1280,T]', s2:'+ LoRA p_ids [T] (0..45)', bg:'#064e3b', bd:'#10b981', out:'Hard Gate', out2:'same phon!', ac:'#34d399'},
+        {t:'Δ-Trajectory Features', s:'c_cent = c − μ_phon', s2:'Δ_L=c(t−3)−c, Δ_R=c(t+3)−c', bg:'#1e3a5f', bd:'#38bdf8', out:'3×1280 cos', out2:'spk cancels!', ac:'#38bdf8'},
+        {t:'220-Clip Target Bank', s:'156,087 Real Frames', s2:'c_tgt [156k,1280] fp16', bg:'#4a1d6a', bd:'#c084fc', out:'+0.25 prev/next', out2:'triphone bonus', ac:'#c084fc'},
+        {t:'Top-8 Softmax Avg', s:'τ=0.08 over Top-8', s2:'100% REAL Target Vecs!', bg:'#064e3b', bd:'#34d399', out:'c_knn', out2:'[1,1280,T]', ac:'#34d399'},
+        {t:'Specialist VIB+U-ViT', s:'nahida_specialist 168M', s2:'NEVER sees male Kotoba!', bg:'#3b1f5c', bd:'#a855f7', out:''},
+      ],
+      bridgeLabel: 'c_knn [1, 1280, T]  — EVERY vector came from a real studio Nahida clip! (99–100% phon match, 70ms GPU)',
+      bridgeColor: '#34d399',
+      formula: 'S(t,j) = 0.35·cos(c̃_t,c̃_j) + 0.325·cos(ΔL_t,ΔL_j) + 0.325·cos(ΔR_t,ΔR_j) + 0.25·(I[prev]+I[next])  s.t. φ_j == φ_t',
+      passed: '100% genuine target-speaker Kotoba vectors with exact Japanese phonemes + coarticulation transitions (13.2% CER — beats raw Kotoba 15.1%!).',
+      blocked: 'ZERO male Kotoba vectors enter the decoder! Static male offset cancels inside ΔL/ΔR & per-phoneme mean centering.',
+    }),
+    desc: 'Your exact idea, supercharged with a hard 46-class LoRA phoneme gate + triphone context + speaker-invariant temporal-delta matching over 27.7 minutes (156,087 frames) of real Nahida studio recordings.',
   },
   crazy_viterbi_utau_kotoba: {
-    title: '★ CRAZY: Neural UTAU (Viterbi Contiguous-Chunk Stitching)',
-    svg: boxSvg([
-      {t:'LoRA E_phon', s:'100% Phon Gate', bg:'#064e3b', bd:'#10b981'},
-      {t:'Viterbi DP', s:'+0.42 Cont Bonus', bg:'#7c2d12', bd:'#f97316'},
-      {t:'~85ms Snippets', s:'Whole Real Moras', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'Specialist U-ViT', s:'Neural Seam Weld', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'Steals whole 80–370ms continuous real-Nahida snippets via Viterbi DP (73% exact triphones!) and lets U-ViT weld seams.'),
-    desc: 'Classic concatenative UTAU / unit-selection synthesis reborn in Kotoba latent space with a 176M Flow-Matching seam welder.',
+    title: '★ CRAZY #2: Neural UTAU (Phoneme-Gated Viterbi Contiguous-Chunk Stitching)',
+    svg: archSvg({
+      row1: [
+        {t:'LoRA Phoneme Gate', s:'Same-phoneme buckets', s2:'Top-48 cands/frame', bg:'#064e3b', bd:'#10b981', out:'[T, 48]', out2:'cands+scores', ac:'#34d399'},
+        {t:'Viterbi DP Trellis', s:'T × 48 exact DP', s2:'Same clip j_t=j_{t-1}+1: +0.42', bg:'#7c2d12', bd:'#f97316', out:'optimal path', out2:'j*[0..T-1]', ac:'#fb923c'},
+        {t:'Real Target Snippets', s:'Avg 8–9 frames (~85ms)', s2:'Max 35 frames (373ms!)', bg:'#1e3a5f', bd:'#38bdf8', out:'c_tgt[j*]', out2:'seam feather', ac:'#38bdf8'},
+        {t:'1-Frame Seam Feather', s:'At jump seams only:', s2:'0.70·c_vit + 0.30·c_knn', bg:'#4a1d6a', bd:'#c084fc', out:'c_vit', out2:'[1,1280,T]', ac:'#c084fc'},
+        {t:'Specialist U-ViT', s:'Neural Seam-Welder', s2:'Renders stitched Kotoba', bg:'#3b1f5c', bd:'#a855f7', out:''},
+      ],
+      bridgeLabel: 'c_viterbi [1, 1280, T]  — Whole 80–370ms continuous real-Nahida recordings woven together (73% exact triphones!)',
+      bridgeColor: '#fb923c',
+      formula: 'DP[t,m] = Score(t,m) + max_p(DP[t−1,p] + 0.42·I[same_clip & Δj=1] + 0.22·I[same_clip & Δj∈{0,2}])',
+      passed: 'Genuine continuous multi-frame target diphones/moras with real target coarticulation; stronger Anti-Male (+0.655, Sim Src 0.087) than frame kNN.',
+      blocked: 'Zero male Kotoba enters decoder. Occasional jump seams can add slight CER (16.1% vs 13.2% kNN) if a rare triphone forces a splice.',
+    }),
+    desc: 'Classic concatenative UTAU / unit-selection synthesis reborn in 1280-d Kotoba space, with our 176M Flow-Matching U-ViT acting as a seamless neural seam-welder and pitch renderer.',
   },
   crazy_coarse_to_fine_ode: {
-    title: '★ CRAZY: eDiff-I Coarse-to-Fine ODE Swap (Pareto Champ!)',
-    svg: boxSvg([
-      {t:'ODE t ∈ [0, 0.5)', s:'Franken-Target', bg:'#064e3b', bd:'#10b981'},
-      {t:'Swap @ t=0.50', s:'Dual Conditioning', bg:'#78350f', bd:'#f59e0b'},
-      {t:'ODE t ∈ [0.5, 1]', s:'Raw Kotoba Fine', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'BigVGAN-v2', s:'11.3% CER +0.68', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'Early ODE locks 100% female Nahida vocal-tract formants via Franken-Target; late ODE swaps to Raw Kotoba for razor-sharp consonants!'),
-    desc: 'Best trade-off found so far: matches exp_v6 femininity (+0.676, beats exp_v6 on deep 2023!) while slashing CER from 18.3% -> 11.3%.',
+    title: '★ CRAZY #3: eDiff-I Coarse-to-Fine Dual-Conditioning ODE Swap (Pareto Champion!)',
+    svg: archSvg({
+      row1: [
+        {t:'Source + Bank', s:'c_raw [1,1280,T]', s2:'c_knn [1,1280,T] (Real Tgt)', bg:'#1e293b', bd:'#64748b', out:'2 conds', out2:'both [1,1280,T]'},
+        {t:'VIB Purify (Both)', s:'cc_coarse = VIB(c_knn)', s2:'cc_fine = VIB(c_raw)', bg:'#1e3a5f', bd:'#38bdf8', out:'fc_1 & fc_2', out2:'[1,T,768]', ac:'#38bdf8'},
+        {t:'ODE Early: t ∈ [0, 0.5)', s:'Uses cc_coarse (Franken)', s2:'Locks 100% Female Formants!', bg:'#064e3b', bd:'#10b981', out:'x_{0.5}', out2:'[1,100,T]', ac:'#34d399'},
+        {t:'SWAP @ t = 0.50!', s:'Switch frame_cond', s2:'fc_1 → fc_2 mid-trajectory', bg:'#78350f', bd:'#f59e0b', out:'x_{0.5}', out2:'same noise', ac:'#fbbf24'},
+        {t:'ODE Late: t ∈ [0.5, 1.0]', s:'Uses cc_fine (Raw Kotoba)', s2:'Carves Razor Consonants!', bg:'#3b1f5c', bd:'#a855f7', out:''},
+      ],
+      row2: [
+        {t:'Early Steps (0..7)', s:'v(x_t, t, fc_Franken)', s2:'Sets F1/F2/F3 & Timbre', bg:'#064e3b', bd:'#10b981', out:'x_0.5', ac:'#34d399'},
+        {t:'Late Steps (8..15)', s:'v(x_t, t, fc_Raw)', s2:'Sharpens /b/,/k/,/n/,/s/', bg:'#1e3a5f', bd:'#38bdf8', out:'mel_norm', ac:'#38bdf8'},
+        {t:'Side Cond (Shared)', s:'Sculpted F0 + RMS=0', s2:'RefMel + Target SpkEmb', bg:'#312e81', bd:'#818cf8', out:'CFG=1.6'},
+        {t:'BigVGAN-v2 24k', s:'mel_hat [1,100,T]', s2:'→ wav [1, 256·T]', bg:'#1e293b', bd:'#64748b', out:''},
+      ],
+      bridgeLabel: 'Dual-Brain ODE: Early steps lock 100% real-Nahida vocal tract geometry; late steps carve crisp source articulation!',
+      bridgeColor: '#fbbf24',
+      formula: 'v_t = v(x_t, t | c_Franken_Nahida) for t < 0.50;   v_t = v(x_t, t | c_raw) for t ≥ 0.50   (16-step Heun ODE, sway s=-1.0)',
+      passed: 'Pareto King: matches exp_v6 Anti-Male (+0.676, beats exp_v6 on deep 2023: +0.696!) while cutting CER almost in half (18.3% → 11.3%!).',
+      blocked: 'Male coarse formant structure is completely overwritten in t∈[0, 0.5) before raw Kotoba is allowed to add fine consonant detail.',
+    }),
+    desc: 'Inspired by eDiff-I image diffusion: speaker gender & vocal-tract geometry are determined in early ODE steps (t<0.5), while crisp consonant articulation is finalized in late ODE steps (t≥0.5). Zero training!',
   },
   crazy_franken_mel_sdedit: {
-    title: '★ CRAZY: Audio SDEdit (Real Stitched Target Mel @ t0=0.40)',
-    svg: boxSvg([
-      {t:'Viterbi Bank', s:'Real Target Mel', bg:'#7c2d12', bd:'#f97316'},
-      {t:'Add Noise t0=0.4', s:'0.6·ε + 0.4·Mel', bg:'#4a1d6a', bd:'#c084fc'},
-      {t:'ODE t: 0.4 → 1.0', s:'Re-Pitch & Weld', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'BigVGAN-v2', s:'+0.708 Anti-Male!', bg:'#064e3b', bd:'#10b981'},
-    ], 'Injects real studio Nahida Mel Spectrogram harmonics directly into the ODE trajectory and re-pitches/melts splice seams.'),
-    desc: 'Beat exp_v6 on BOTH Anti-Male (+0.708 vs +0.684) AND CER (16.6% vs 18.3%) with zero training.',
+    title: '★ CRAZY #4: Audio SDEdit (Direct Real-Target Mel Stitching + Halfway ODE Weld @ t0=0.40)',
+    svg: archSvg({
+      row1: [
+        {t:'Viterbi Target Path', s:'Same j*[0..T-1] from', s2:'220-Clip Target Bank', bg:'#064e3b', bd:'#10b981', out:'index', out2:'[T]', ac:'#34d399'},
+        {t:'REAL Target Mel!', s:'mel_vit = mel_tgt[j*]', s2:'[1, 100, T] REAL audio!', bg:'#7c2d12', bd:'#f97316', out:'[1,100,T]', out2:'has seams', ac:'#fb923c'},
+        {t:'Rectified Noise @ t0', s:'x_0.4 = 0.6·ε + 0.4·mel_vit', s2:'Injects real harmonics!', bg:'#4a1d6a', bd:'#c084fc', out:'x_{0.40}', out2:'start state', ac:'#c084fc'},
+        {t:'ODE Weld t: 0.4→1.0', s:'Specialist U-ViT + F0', s2:'Re-pitches & melts seams!', bg:'#3b1f5c', bd:'#a855f7', out:'mel_norm', out2:'[1,100,T]', ac:'#38bdf8'},
+        {t:'BigVGAN-v2 24k', s:'mel_hat [1,100,T]', s2:'→ wav [1, 256·T]', bg:'#1e293b', bd:'#64748b', out:''},
+      ],
+      bridgeLabel: 'Starts Flow-Matching ODE 40% already inside REAL studio Nahida Mel Spectrogram space (+0.708 Anti-Male!)',
+      bridgeColor: '#c084fc',
+      formula: 'x_{t0} = (1 − (1−σ_min)·t0)·ε + t0·mel_viterbi_Nahida  (t0=0.40)  →  Heun ODE t: 0.40 → 1.0 guided by c_viterbi + sculpted F0',
+      passed: 'Real Nahida studio harmonic texture, formant brightness & breathiness directly in mel space — beat exp_v6 on BOTH Anti-Male (+0.708) & CER (16.6%)!',
+      blocked: 'Starting at t0=0.40 leaves slightly higher high-band grain (flat 1-4k = 0.097) from raw mel jump discontinuities.',
+    }),
+    desc: 'Audio SDEdit: instead of generating from pure Gaussian noise at t=0, stitches real studio Nahida mel spectrograms and lets the Flow-Matching ODE re-pitch them and weld every seam.',
   },
   crazy_neg_prompt_cfg: {
-    title: '★ CRAZY: Negative-Prompt Anti-Male CFG (+Tgt − Neuvillette)',
-    svg: boxSvg([
-      {t:'Raw Kotoba', s:'95-Spk Base U-ViT', bg:'#1e3a5f', bd:'#38bdf8'},
-      {t:'+1.6·(v_Tgt−v_u)', s:'Positive Target', bg:'#064e3b', bd:'#10b981'},
-      {t:'−0.55·v_Neuv', s:'Repel Deep Male!', bg:'#5c1c1c', bd:'#ef4444'},
-      {t:'BigVGAN-v2', s:'8.6% CER on 2026', bg:'#3b1f5c', bd:'#a855f7'},
-    ], 'Stable-Diffusion-style negative prompting at every ODE step: pushes spectrogram velocity away from deep-male Neuvillette!'),
-    desc: 'Lowest CER (8.6%) and cleanest audio (flat 0.042) on 34j_2026! Combine with Franken early steps for deep 34j_2023.',
+    title: '★ CRAZY #5: Negative-Prompt Anti-Male CFG (+Target − 0.55×Neuvillette inside 95-Spk U-ViT)',
+    svg: archSvg({
+      row1: [
+        {t:'Raw Source Kotoba', s:'c_raw [1,1280,T]', s2:'→ massive_base_95spk VIB', bg:'#1e293b', bd:'#64748b', out:'cc [1,1280,T]', out2:'3 evals/step'},
+        {t:'v_pos (Target)', s:'spk = Target (Nahida)', s2:'+ Target RefMel [≤40,768]', bg:'#064e3b', bd:'#10b981', out:'+1.6·(v_p−v_u)', out2:'pull target', ac:'#34d399'},
+        {t:'v_neg (Deep Male!)', s:'spk = Neuvillette (93Hz)', s2:'ref_mel = null_ref', bg:'#7f1d1d', bd:'#ef4444', out:'+0.55·(v_p−v_n)', out2:'REPEL MALE!', ac:'#f87171'},
+        {t:'v_uncond (Null)', s:'null_spk + null_ref', s2:'f0=0, rms=0', bg:'#334155', bd:'#94a3b8', out:'combine', out2:'t < 0.90', ac:'#94a3b8'},
+        {t:'Guided Velocity v*', s:'16-step Heun ODE', s2:'mel_norm [1,100,T]', bg:'#3b1f5c', bd:'#a855f7', out:''},
+      ],
+      bridgeLabel: 'Stable-Diffusion Negative Prompting for Voice Conversion — ZERO training, 8.6% CER & 0.042 cleanest flat 1-4k on 34j_2026!',
+      bridgeColor: '#f87171',
+      formula: 'v*(x_t, t) = v_uncond + 1.6·(v_Nahida − v_uncond) + w(t)·0.55·(v_Nahida − v_Neuvillette)   [w(t)=1 for t<0.7, ramps to 0 by t=0.9]',
+      passed: 'Lowest CER (8.6%) and cleanest audio (flat 0.042) of ALL 10 systems on 34j_2026, with +0.685 Anti-Male!',
+      blocked: 'On raw deep-male 34j_2023 without Franken-stitching, raw Kotoba male leak overwhelms repulsion alone (combine with Franken early steps for +0.721 record!).',
+    }),
+    desc: 'Exploits the fact that massive_base_95spk learned BOTH anime females AND deep males (Neuvillette, Zhongli) in one U-ViT: actively subtracts the deep-male velocity field at every ODE step!',
   },
 };
 
@@ -1324,19 +1498,29 @@ async function playSine() {
 let LAST_VOICE_BLOB = null;
 async function synthVoice() {
   if (!CUR_CLIP) return;
-  document.getElementById('studioStatus').textContent = 'Running 176M U-ViT + BigVGAN-v2 on RTX 4070 SUPER...';
+  const stEl = document.getElementById('studioStatus');
+  stEl.textContent = 'Running 176M U-ViT + BigVGAN-v2 on RTX 4070 SUPER (low-VRAM swap)...';
   const t0 = performance.now();
-  const r = await fetch('/api/synth_voice', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({clip: CUR_CLIP.id, params: getParams()}),
-  });
-  const blob = await r.blob();
-  LAST_VOICE_BLOB = blob;
-  const dt = ((performance.now() - t0) / 1000).toFixed(2);
-  const el = document.getElementById('voiceOut');
-  el.src = URL.createObjectURL(blob);
-  el.play();
-  document.getElementById('studioStatus').textContent = `Synthesized on GPU in ${dt}s!`;
+  try {
+    const r = await fetch('/api/synth_voice', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({clip: CUR_CLIP.id, params: getParams()}),
+    });
+    if (!r.ok) {
+      const txt = await r.text();
+      stEl.textContent = `Error ${r.status}: ${txt.slice(0, 180)}`;
+      return;
+    }
+    const blob = await r.blob();
+    LAST_VOICE_BLOB = blob;
+    const dt = ((performance.now() - t0) / 1000).toFixed(2);
+    const el = document.getElementById('voiceOut');
+    el.src = URL.createObjectURL(blob);
+    el.play();
+    stEl.textContent = `Synthesized on GPU in ${dt}s!`;
+  } catch (err) {
+    stEl.textContent = 'Request failed: ' + err;
+  }
 }
 
 async function saveTake() {
@@ -1602,40 +1786,44 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            n = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
-            u = urllib.parse.urlparse(self.path)
-            if u.path == "/api/preview_f0":
-                f0_out, _, u_air, sag_db, delta_non_med, rms_db = engine.compute_f0_and_telemetry(body["clip"], body.get("params", {}))
-                self._send_json({
-                    "f0": [round(float(x), 1) for x in f0_out[::2]],
-                    "u_air": [round(float(x), 3) for x in u_air[::2]],
-                    "sag_db": [round(float(x), 2) for x in sag_db[::2]],
-                    "delta_non_med_st": [(None if not math.isfinite(float(x)) else round(float(x), 2)) for x in delta_non_med[::2]],
-                    "rms_db": [round(float(x), 1) for x in rms_db[::2]],
-                })
-                return
-            if u.path == "/api/synth_sine":
-                data = engine.synthesize_sine(body["clip"], body.get("params", {}))
-                self._send_bytes(data, "audio/wav")
-                return
-            if u.path == "/api/synth_voice":
-                data, _ = engine.synthesize_voice(body["clip"], body.get("params", {}))
-                self._send_bytes(data, "audio/wav")
-                return
-            if u.path == "/api/save_take":
-                safe_name = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in str(body.get("name", "take")))[:64]
-                stamp = int(time.time())
-                base = f"{safe_name}_{stamp}"
-                params = body.get("params", {})
-                v_bytes, _ = engine.synthesize_voice(body["clip"], params)
-                s_bytes = engine.synthesize_sine(body["clip"], params)
-                (SAVED_TAKES_DIR / f"{base}.wav").write_bytes(v_bytes)
-                (SAVED_TAKES_DIR / f"{base}_sine.wav").write_bytes(s_bytes)
-                (SAVED_TAKES_DIR / f"{base}.json").write_text(json.dumps({"clip": body["clip"], "params": params}, indent=2), encoding="utf-8")
-                self._send_json({"name": safe_name, "wav": f"{base}.wav", "sine": f"{base}_sine.wav", "params": params})
-                return
-            self.send_error(HTTPStatus.NOT_FOUND)
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                u = urllib.parse.urlparse(self.path)
+                if u.path == "/api/preview_f0":
+                    f0_out, _, u_air, sag_db, delta_non_med, rms_db = engine.compute_f0_and_telemetry(body["clip"], body.get("params", {}))
+                    self._send_json({
+                        "f0": [round(float(x), 1) for x in f0_out[::2]],
+                        "u_air": [round(float(x), 3) for x in u_air[::2]],
+                        "sag_db": [round(float(x), 2) for x in sag_db[::2]],
+                        "delta_non_med_st": [(None if not math.isfinite(float(x)) else round(float(x), 2)) for x in delta_non_med[::2]],
+                        "rms_db": [round(float(x), 1) for x in rms_db[::2]],
+                    })
+                    return
+                if u.path == "/api/synth_sine":
+                    data = engine.synthesize_sine(body["clip"], body.get("params", {}))
+                    self._send_bytes(data, "audio/wav")
+                    return
+                if u.path == "/api/synth_voice":
+                    data, _ = engine.synthesize_voice(body["clip"], body.get("params", {}))
+                    self._send_bytes(data, "audio/wav")
+                    return
+                if u.path == "/api/save_take":
+                    safe_name = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in str(body.get("name", "take")))[:64]
+                    stamp = int(time.time())
+                    base = f"{safe_name}_{stamp}"
+                    params = body.get("params", {})
+                    v_bytes, _ = engine.synthesize_voice(body["clip"], params)
+                    s_bytes = engine.synthesize_sine(body["clip"], params)
+                    (SAVED_TAKES_DIR / f"{base}.wav").write_bytes(v_bytes)
+                    (SAVED_TAKES_DIR / f"{base}_sine.wav").write_bytes(s_bytes)
+                    (SAVED_TAKES_DIR / f"{base}.json").write_text(json.dumps({"clip": body["clip"], "params": params}, indent=2), encoding="utf-8")
+                    self._send_json({"name": safe_name, "wav": f"{base}.wav", "sine": f"{base}_sine.wav", "params": params})
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                free_gpu()
+                self._send_json({"error": f"{type(exc).__name__}: {exc}"}, code=500)
 
     return Handler
 
