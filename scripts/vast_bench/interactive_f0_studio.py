@@ -53,6 +53,7 @@ from .local_encoder_and_f0_lab import load_target_ref_mels, pull_local_models
 from .plot_exp_v6_forensics import extract_fcpe_f0, extract_rms_db
 
 LAB_DIR = Path("/home/z/voicepaw2/bench_results/exp_v6_local_lab")
+EXP_V6_GAL_DIR = Path("/home/z/voicepaw2/bench_results/exp_v6/gallery")
 SAVED_TAKES_DIR = LAB_DIR / "manual_takes"
 
 
@@ -77,6 +78,38 @@ class LocalStudioEngine:
         self.mel_std = phon_extra["mel_std"].float().to(self.dev)
         self.spk_name_to_id: dict[str, int] = self.phon_meta["spk_name_to_id"]
         self.ref_mel, _, self.ref_single_wav = load_target_ref_mels(self.mel_ext, self.mel_mean, self.mel_std, self.dev)
+        # Load 8 diverse real studio target reference samples per speaker (for rich listening + selectable mel prompts!)
+        self.target_ref_bank: dict[str, list[dict[str, Any]]] = {}
+        bench_root = Path("/home/z/voicepaw2/data/bench_local/wavs")
+        for tgt in ("Nahida", "Furina", "Klee"):
+            tdir = bench_root / tgt
+            entries: list[dict[str, Any]] = []
+            if tdir.exists():
+                cands = []
+                for p in sorted(tdir.glob("*.wav")):
+                    info = sf.info(p)
+                    if 2.4 <= info.duration <= 8.0:
+                        cands.append((p, float(info.duration)))
+                # Pick 8 well-spaced clips across varied durations (short, medium, long!)
+                cands.sort(key=lambda x: x[1])
+                if len(cands) > 8:
+                    idxs = np.linspace(0, len(cands) - 1, 8).round().astype(int)
+                    picked = [cands[i] for i in idxs]
+                else:
+                    picked = cands[:8]
+                for k_i, (p, dur_s) in enumerate(picked):
+                    wr, sr_r = sf.read(p, dtype="float32")
+                    if wr.ndim > 1:
+                        wr = wr.mean(axis=1)
+                    w24 = resample_audio(wr, sr_r, SR) if sr_r != SR else wr.astype(np.float32)
+                    with torch.no_grad():
+                        m = self.mel_ext(torch.from_numpy(w24).float().unsqueeze(0).to(self.dev))[0]
+                        m_norm = ((m[:, : min(m.shape[-1], 320)] - self.mel_mean) / self.mel_std).unsqueeze(0).cpu()
+                    entries.append({
+                        "idx": k_i, "name": p.name, "path": str(p),
+                        "dur_s": round(dur_s, 2), "mel_norm": m_norm,
+                    })
+            self.target_ref_bank[tgt] = entries
 
         # Lazy cache for legacy encoders (so VRAM stays <3 GB)
         self._legacy_key: str | None = None
@@ -258,6 +291,13 @@ class LocalStudioEngine:
         mute_br = bool(params.get("mute_breath", False))
         tempo = float(params.get("tempo_scale", 1.0))
         steps = int(params.get("steps", 16))
+        ref_idx = params.get("ref_idx", None)
+        ref_mel_u = self.ref_mel[tgt]
+        if ref_idx is not None and tgt in self.target_ref_bank:
+            bank = self.target_ref_bank[tgt]
+            ri = int(ref_idx)
+            if 0 <= ri < len(bank):
+                ref_mel_u = bank[ri]["mel_norm"].to(self.dev)
         f0_out, uv_eff = self.compute_f0(clip_id, params)
 
         with self.lock:
@@ -285,7 +325,7 @@ class LocalStudioEngine:
                     cc, _ = self.phon_net.encode_phonemes(p_u, c_u)
                     mel_n = self.phon_net.sample_mel_norm(
                         c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t),
-                        speaker_id=sid, ref_mel_norm=self.ref_mel[tgt],
+                        speaker_id=sid, ref_mel_norm=ref_mel_u,
                         steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
                     )
             else:
@@ -306,7 +346,7 @@ class LocalStudioEngine:
                     cc, _ = net.purify_content(c_u)
                     mel_n = net.sample_mel_norm(
                         c_clean=cc, f0=f0_t, uv=uv_t, rms=torch.zeros_like(uv_t),
-                        speaker_id=sid, ref_mel_norm=self.ref_mel[tgt],
+                        speaker_id=sid, ref_mel_norm=ref_mel_u,
                         steps=steps, cfg_scale=1.6, drop_rms_infer=True, seed=42,
                     )
 
@@ -356,6 +396,14 @@ STUDIO_HTML = r"""<!doctype html>
   th { background: #0f172a; color: var(--accent); }
   .badge { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 700; background: #0f172a; border: 1px solid var(--border); margin-right: 4px; }
   .take-item { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-top: 8px; }
+  .chip-row { display: flex; gap: 5px; flex-wrap: wrap; margin: 6px 0; }
+  .chip { background: #0f172a; color: #cbd5e1; border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer; font-weight: 600; }
+  .chip.active { background: #059669; border-color: #34d399; color: #fff; }
+  .fig-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 12px; margin-top: 10px; }
+  .fig-card { background: #0b1120; border: 1px solid var(--border); border-radius: 9px; padding: 12px; }
+  .fig-card h4 { margin: 0 0 6px; font-size: 13px; color: #38bdf8; }
+  .fig-card .desc { font-size: 12px; color: #cbd5e1; margin-top: 6px; }
+  .fig-card svg { width: 100%; height: auto; display: block; border-radius: 6px; background: #0f172a; }
 </style>
 </head>
 <body>
@@ -366,6 +414,7 @@ STUDIO_HTML = r"""<!doctype html>
   <button class="tabbtn active" onclick="showTab('studio', this)">1. Interactive Manual F0 Sculptor (GPU Live)</button>
   <button class="tabbtn" onclick="showTab('enc', this)">2. Anti-Male Encoder Showdown (Fixed Clean F0)</button>
   <button class="tabbtn" onclick="showTab('f0lab', this)">3. My 7 Simple F0 Trials (Voice + Pure Sine)</button>
+  <button class="tabbtn" onclick="showTab('figs', this)">4. All Model &amp; F0 Figures (Cheat-Sheet)</button>
 </div>
 
 <!-- ================= TAB 1: INTERACTIVE MANUAL F0 SCULPTOR ================= -->
@@ -387,7 +436,7 @@ STUDIO_HTML = r"""<!doctype html>
         </div>
         <div>
           <label>Anti-Male Encoder (Reusable!)</label>
-          <select id="encSel">
+          <select id="encSel" onchange="renderActiveFigures()">
             <option value="expv6_pure_phon_lora">exp_v6 Pure-Phoneme + Source LoRA (Recommended)</option>
             <option value="expv6_phon_fsq4_lora">exp_v6 Phoneme + 4-bit FSQ + Source LoRA</option>
             <option value="expv6_pure_phon_joint">exp_v6 Pure-Phoneme + Joint 2023+2026 LoRA</option>
@@ -416,12 +465,22 @@ STUDIO_HTML = r"""<!doctype html>
       <div id="clipText" style="margin-top:10px; font-size:13px; color:#fde68a;"></div>
     </div>
 
-    <div class="card" style="flex: 1;">
+    <div class="card" style="flex: 1.25;">
       <label>Reference Source Audio</label>
       <audio id="srcAudio" controls></audio>
-      <label style="margin-top:8px;">Real Target Voice Reference (<span id="tgtRefLbl">Nahida</span>)</label>
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
+        <label style="margin:0;">Real <span id="tgtRefLbl">Nahida</span> Studio Samples (8 clips — click to play!)</label>
+        <label style="margin:0; font-size:11px; color:#a7f3d0;"><input id="c_useref" type="checkbox" checked> Use as mel prompt</label>
+      </div>
+      <div id="tgtRefChips" class="chip-row"></div>
       <audio id="tgtAudio" controls></audio>
     </div>
+  </div>
+
+  <!-- Live Active Encoder + Active F0 Method Visual Diagram Strip -->
+  <div class="row" id="activeFigStrip" style="margin-bottom:14px;">
+    <div class="fig-card" style="flex:1; min-width:320px;" id="activeEncFig"></div>
+    <div class="fig-card" style="flex:1; min-width:320px;" id="activeF0Fig"></div>
   </div>
 
   <div class="card" style="margin-bottom:14px;">
@@ -508,6 +567,29 @@ STUDIO_HTML = r"""<!doctype html>
   <div id="f0Cards"></div>
 </div>
 
+<!-- ================= TAB 4: ALL MODEL & F0 FIGURES (CHEAT-SHEET) ================= -->
+<div id="tab_figs" class="panel">
+  <div class="card" style="margin-bottom:14px;">
+    <b>All Anti-Male Encoder Architectures (Visual Cheat-Sheet)</b>
+    <div id="allEncFigs" class="fig-grid"></div>
+  </div>
+  <div class="card" style="margin-bottom:14px;">
+    <b>All F0 Conversion Methods &amp; Physics Formulas (Visual Cheat-Sheet)</b>
+    <div id="allF0Figs" class="fig-grid"></div>
+  </div>
+  <div class="card">
+    <b>Saved Forensic Reference Figures (Nahida vs 34j Speaking Style &amp; Pitch Autopsy)</b>
+    <div style="margin-top:10px;">
+      <div style="font-size:13px; color:#93c5fd; font-weight:700;">1. Way of Speaking: 6 Real Nahida Studio Clips vs 6 of Your 34j_2026 Clips</div>
+      <img src="/exp_v6_gal/analysis/02_nahida_vs_34j_individual_clips.png" style="max-width:100%; border-radius:8px; margin:6px 0 18px; background:#fff;" onerror="this.style.display='none'">
+      <div style="font-size:13px; color:#93c5fd; font-weight:700;">2. Speaking-Style Population Fingerprint (Real Nahida vs 34j_2026 vs 34j_2023)</div>
+      <img src="/exp_v6_gal/analysis/03_speaking_style_statistics.png" style="max-width:100%; border-radius:8px; margin:6px 0 18px; background:#fff;" onerror="this.style.display='none'">
+      <div style="font-size:13px; color:#93c5fd; font-weight:700;">3. Pitch-Accent Autopsy on utt01 (Why 5-level Gaussian Failed vs 2-Level Mora)</div>
+      <img src="/exp_v6_gal/analysis/01_utt01_pitch_accent_forensics.png" style="max-width:100%; border-radius:8px; margin:6px 0 6px; background:#fff;" onerror="this.style.display='none'">
+    </div>
+  </div>
+</div>
+
 <script>
 let CLIPS = [];
 let CUR_CLIP = null;
@@ -516,6 +598,8 @@ let CUR_UAIR = [];
 let CUR_SAG = [];
 let CUR_DELTA = [];
 let CUR_RMS = [];
+let CUR_REF_IDX = 0;
+let CUR_REF_LIST = [];
 let ANCHORS = []; // [{t, delta_st}]
 let DRAG_IDX = -1;
 let CURRENT_METHOD = "lung_air_cumulative";
@@ -561,26 +645,198 @@ function getParams() {
     use_soft_clamp: document.getElementById('c_clamp').checked,
     preserve_cf0: document.getElementById('c_cf0').checked,
     mute_breath: document.getElementById('c_mute').checked,
+    ref_idx: document.getElementById('c_useref')?.checked ? CUR_REF_IDX : null,
     anchors: ANCHORS,
   };
 }
 
-function syncSliderLabels() {
-  for (const [sid, vid] of [
-    ['s_med','v_med'],['s_swing','v_swing'],['s_alift','v_alift'],['s_aknee','v_aknee'],
-    ['s_apow','v_apow'],['s_esag','v_esag'],['s_spow','v_spow'],['s_eexp','v_eexp'],
-    ['s_lref','v_lref'],['s_decl','v_decl'],['s_tail','v_tail'],['s_sm','v_sm'],
-    ['s_mstep','v_mstep'],['s_tempo','v_tempo'],
-  ]) {
-    document.getElementById(vid).textContent = document.getElementById(sid).value;
-  }
+// ===== VISUAL MODEL & F0 ARCHITECTURE FIGURES (INLINE SVG) =====
+function boxSvg(nodes, subtitle) {
+  const w = 540, h = 92;
+  const n = nodes.length;
+  const gap = 14;
+  const bw = Math.floor((w - 20 - gap * (n - 1)) / n);
+  let els = '';
+  nodes.forEach((nd, i) => {
+    const x = 10 + i * (bw + gap);
+    els += `<rect x="${x}" y="14" width="${bw}" height="46" rx="7" fill="${nd.bg}" stroke="${nd.bd}" stroke-width="1.5"/>`;
+    els += `<text x="${x + bw/2}" y="33" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle">${nd.t}</text>`;
+    els += `<text x="${x + bw/2}" y="49" fill="#cbd5e1" font-size="9" text-anchor="middle">${nd.s}</text>`;
+    if (i < n - 1) {
+      const ax = x + bw + 2, bx = x + bw + gap - 2;
+      els += `<line x1="${ax}" y1="37" x2="${bx}" y2="37" stroke="#94a3b8" stroke-width="1.6"/>`;
+      els += `<polygon points="${bx},37 ${bx-5},33 ${bx-5},41" fill="#94a3b8"/>`;
+    }
+  });
+  els += `<text x="10" y="79" fill="#94a3b8" font-size="10">${subtitle}</text>`;
+  return `<svg viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg">${els}</svg>`;
 }
 
-function onTargetChange() {
+const ENC_SPECS = {
+  expv6_pure_phon_lora: {
+    title: 'exp_v6 Pure-Phoneme Firewall + 1.4MB Source LoRA',
+    svg: boxSvg([
+      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
+      {t:'E_phon + LoRA', s:'46-cls + 1.4MB', bg:'#0f3d2e', bd:'#10b981'},
+      {t:'Top-4 Simplex', s:'tau=0.5 FIREWALL', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'Hard 46-class Japanese phoneme + <breath> firewall. 0% continuous male timbre bypass; LoRA tunes pronunciation to your voice.'),
+    desc: 'Best clean anti-male separation + exact Japanese phonetics (N vs R fixed). Target decoder trained on 100% real studio anime clips.',
+  },
+  expv6_phon_fsq4_lora: {
+    title: 'exp_v6 Phoneme Firewall + 4-bit FSQ Prosody + Source LoRA',
+    svg: boxSvg([
+      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
+      {t:'E_phon+LoRA', s:'Top-4 46-cls', bg:'#0f3d2e', bd:'#10b981'},
+      {t:'+ 4-bit FSQ', s:'16 codes 23Hz', bg:'#4c1d3d', bd:'#f472b6'},
+      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'Adds ultra-tight 4-bit (16-code, 50% dropout, GRL) prosody branch on top of 46-class phonemes for extra expressiveness.'),
+    desc: 'Highest objective Sim Tgt (0.805 on 34j_2026) & lowest CER (11.1% / 18.7% on 34j_2023) in controlled lab.',
+  },
+  expv6_pure_phon_joint: {
+    title: 'exp_v6 Pure-Phoneme + Joint 2023↔2026 DTW Source LoRA',
+    svg: boxSvg([
+      {t:'Kotoba-v2', s:'2023 or 2026', bg:'#1e293b', bd:'#475569'},
+      {t:'Joint DTW LoRA', s:'2023↔2026 KL', bg:'#0f3d2e', bd:'#34d399'},
+      {t:'Top-4 Simplex', s:'46-cls + <br>', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'Trained jointly on both your low (2023) & womanly (2026) takes with phoneme-synchronous KL invariance.'),
+    desc: 'Forces identical phoneme posteriors whether you speak low (2023) or womanly (2026). Great for low-voice robustness.',
+  },
+  expv6_pure_phon_zeroshot: {
+    title: 'exp_v6 Pure-Phoneme Firewall (Zero-Shot, No LoRA)',
+    svg: boxSvg([
+      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
+      {t:'Base E_phon', s:'97.6% Genshin', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'Top-4 Simplex', s:'tau=0.5', bg:'#1e3a5f', bd:'#38bdf8'},
+      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'Pure speaker-free zero-shot baseline trained on 58,862 Genshin clips without any 34j adaptation.'),
+    desc: 'Works on any unseen speaker (Neuvillette, Dainsleif, you) out of the box with zero fine-tuning.',
+  },
+  expv4_cont_specialist: {
+    title: 'exp_v4 Continuous VIB-DeMasc Specialist (Legacy Baseline)',
+    svg: boxSvg([
+      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
+      {t:'192-d VIB', s:'+0.4·skip LEAK', bg:'#5c2b16', bd:'#f97316'},
+      {t:'176M Spec', s:'Real Nahida', bg:'#3b1f5c', bd:'#a855f7'},
+      {t:'BigVGAN-v2', s:'24kHz 100-mel', bg:'#1e293b', bd:'#475569'},
+    ], 'Wide 192-d continuous bottleneck + 0.4 residual skip: crisp pronunciation, but leaks continuous male formant/timbre cues.'),
+    desc: 'Reference baseline showing how much extra male-timbre suppression exp_v6 achieves.',
+  },
+  expv5_fsq1000_base: {
+    title: 'exp_v5 Hard FSQ-1000 25Hz (Unsupervised Legacy Baseline)',
+    svg: boxSvg([
+      {t:'Kotoba-v2', s:'1280-d 50Hz', bg:'#1e293b', bd:'#475569'},
+      {t:'FSQ [8,5,5,5]', s:'1000 codes 25Hz', bg:'#5c1c1c', bd:'#ef4444'},
+      {t:'No Phoneme Sup', s:'N ≈ R bug!', bg:'#5c1c1c', bd:'#ef4444'},
+      {t:'176M U-ViT', s:'ZERO RMS + F0', bg:'#3b1f5c', bd:'#a855f7'},
+    ], 'Zero-residual discrete bottleneck, but unsupervised Euclidean distance conflated Japanese /nʲ/ (ニュ) with /ɾʲ/ (リュ).'),
+    desc: 'Kept as controlled comparison proving why supervised phonemic distance in exp_v6 cuts CER in half.',
+  },
+};
+
+function curveSvg(pathD, xLbl, yLbl, formula, color) {
+  return `<svg viewBox="0 0 540 92" xmlns="http://www.w3.org/2000/svg">
+    <rect x="10" y="10" width="155" height="72" rx="6" fill="#0b1120" stroke="#334155"/>
+    <line x1="26" y1="68" x2="154" y2="68" stroke="#475569" stroke-width="1"/>
+    <line x1="26" y1="68" x2="26" y2="18" stroke="#475569" stroke-width="1"/>
+    <path d="${pathD}" fill="none" stroke="${color}" stroke-width="2.5"/>
+    <text x="90" y="79" fill="#94a3b8" font-size="8.5" text-anchor="middle">${xLbl}</text>
+    <text x="20" y="45" fill="#94a3b8" font-size="8.5" text-anchor="middle" transform="rotate(-90 20 45)">${yLbl}</text>
+    <text x="178" y="34" fill="#f8fafc" font-size="11.5" font-weight="700">${formula}</text>
+    <text x="178" y="54" fill="#a7f3d0" font-size="10">+ Keep Consonant CF0 (raw − smooth35ms micro-dips)</text>
+    <text x="178" y="72" fill="#94a3b8" font-size="9.5">Preserves voiced stops (/b/,/d/,/g/) while reshaping macro melody.</text>
+  </svg>`;
+}
+
+const F0_SPECS = {
+  lung_air_cumulative: {
+    title: '★ Lung-Air Depletion (Nonlinear u^p, <breath>-Reset)',
+    svg: curveSvg('M 26 66 L 62 66 Q 112 65 152 20', 'Used Lung Air u(t)', '+ΔF0 (st)', 'ΔF0(t) = +G · max(0, (u(t)−knee)/(1−knee))^p', '#c084fc'),
+    desc: 'Integrates voiced RMS^γ per breath cycle (resets ONLY on <breath>, NOT silent pauses like また→東寺). Flat while lungs are full, accelerates nonlinearly as air runs out.',
+  },
+  subglottal_leaky_tank: {
+    title: '★ Subglottal Leaky Lung Tank + Energy Sag Hybrid',
+    svg: curveSvg('M 26 66 Q 68 58 92 28 L 98 62 Q 130 56 152 22', 'Time (refills on <br>)', '+ΔF0 (st)', 'ΔF0 = G·u_tank^p + β·(sag_dB/10)^q·10', '#38bdf8'),
+    desc: 'Continuous lung tank drains with vocal energy & partially refills during <breath>, combined with nonlinear low-energy sag compensation.',
+  },
+  energy_coupled_sag: {
+    title: '★ Instantaneous Energy-Sag Lift (dB^q)',
+    svg: curveSvg('M 26 66 Q 92 64 152 22', 'RMS Drop Below p75 (dB)', '+ΔF0 (st)', 'ΔF0(t) = +β · (max(0, E_p75 − E(t))/10)^q · 10', '#fbbf24'),
+    desc: 'Time-independent: lifts ONLY low-energy air-starved syllables proportionally to loudness dip^q (your measured slope is +0.15 st/dB vs Nahida +0.08).',
+  },
+  adaptive_energy_regression: {
+    title: '★ Auto Energy+Air Decorrelation (Per-Clip Ridge Fit)',
+    svg: curveSvg('M 26 65 C 70 62 110 46 152 24', 'Combined [u^p, sag^q]', '+ΔF0 (st)', 'Fit F0 ~ b1·u^p + b2·sag^q; cancel ratio·min(0, b)', '#34d399'),
+    desc: 'Automatically measures how steeply THIS clip drops with lung air & energy, and cancels only the negative (sagging) slope.',
+  },
+  mean_std_match: {
+    title: 'Swing Compress / Log-F0 Median Match',
+    svg: curveSvg('M 26 62 L 152 26', 'Source log-F0', 'Target F0', 'log F0_out = log(Med) + swing · (log F0 − src_med)', '#2dd4bf'),
+    desc: 'Cleanest baseline: shifts median to Target Hz and scales pitch excursion by Swing Scale (0.65–0.75x brings your 10.6 st swing to Nahida’s 7.6 st).',
+  },
+  decl_undo_tail_lift: {
+    title: 'Time-Based Declination Undo + Clause-End Lift',
+    svg: curveSvg('M 26 60 L 122 44 Q 140 36 152 22', 'Clause Time t', '+ΔF0 (st)', 'ΔF0 = undo·(t − t_mid) + tail_lift·cos_ramp(last 220ms)', '#f97316'),
+    desc: 'Undoes linear time declination inside each unvoiced-separated clause + gentle raised-cosine lift on the final 220ms.',
+  },
+  const_shift: {
+    title: 'Pure Constant Semitone Shift (+N st)',
+    svg: curveSvg('M 26 44 L 152 44', 'Time', '+ΔF0 (st)', 'F0_out(t) = F0_src(t) · 2^(shift_st / 12)', '#94a3b8'),
+    desc: 'Zero shape modification: shifts every voiced frame by a constant interval. Preserves 100% of original melody (can spike >410 Hz).',
+  },
+  mora_2level_spline: {
+    title: 'Pure 2-Level Binary Mora (L / H) PCHIP Spline',
+    svg: curveSvg('M 26 60 L 56 60 L 62 28 L 106 28 L 112 60 L 152 60', 'Vowel Mora Nuclei', 'L / H', 'Extract binary L/H per vowel -> ±step/2 PCHIP + CF0', '#fb7185'),
+    desc: 'Replaces source F0 with clean Japanese binary L/H mora pitch + gentle -2.0 st/s Nahida declination + consonant CF0 dips.',
+  },
+  hybrid_mora: {
+    title: 'Hybrid 55% 2-Level Binary Mora + 45% DeclUndo',
+    svg: curveSvg('M 26 58 Q 62 32 94 34 T 152 54', 'Time', 'F0', 'log F0 = 0.55·log(Mora2Lvl) + 0.45·log(DeclUndo)', '#a78bfa'),
+    desc: 'Blends binary Japanese mora clarity with natural continuous source expressiveness.',
+  },
+  no_method: {
+    title: 'No Method (Raw Source F0 Unchanged)',
+    svg: curveSvg('M 26 64 L 152 64', 'Time', 'ΔF0 = 0', 'F0_out(t) = F0_src(t)  (raw male pitch)', '#64748b'),
+    desc: 'Passes raw source F0 straight to the decoder so you can hear pure vocal-tract / timbre conversion without any pitch shift.',
+  },
+};
+
+function renderActiveFigures() {
+  const encKey = document.getElementById('encSel').value;
+  const es = ENC_SPECS[encKey] || ENC_SPECS.expv6_pure_phon_lora;
+  document.getElementById('activeEncFig').innerHTML = `<h4>Active Encoder: ${es.title}</h4>${es.svg}<div class="desc">${es.desc}</div>`;
+  const fs = F0_SPECS[CURRENT_METHOD] || F0_SPECS.lung_air_cumulative;
+  document.getElementById('activeF0Fig').innerHTML = `<h4>Active F0 Model: ${fs.title}</h4>${fs.svg}<div class="desc">${fs.desc}</div>`;
+}
+
+function renderCheatSheetTab() {
+  document.getElementById('allEncFigs').innerHTML = Object.values(ENC_SPECS)
+    .map(es => `<div class="fig-card"><h4>${es.title}</h4>${es.svg}<div class="desc">${es.desc}</div></div>`).join('');
+  document.getElementById('allF0Figs').innerHTML = Object.values(F0_SPECS)
+    .map(fs => `<div class="fig-card"><h4>${fs.title}</h4>${fs.svg}<div class="desc">${fs.desc}</div></div>`).join('');
+}
+
+function selectTargetRef(idx, autoplay) {
+  const tgt = document.getElementById('tgtSel').value;
+  CUR_REF_IDX = idx;
+  document.querySelectorAll('#tgtRefChips .chip').forEach((el, i) => el.classList.toggle('active', i === idx));
+  const au = document.getElementById('tgtAudio');
+  au.src = `/api/target_ref?target=${encodeURIComponent(tgt)}&idx=${idx}`;
+  if (autoplay) au.play();
+}
+
+async function onTargetChange() {
   const tgt = document.getElementById('tgtSel').value;
   document.getElementById('tgtRefLbl').textContent = tgt;
-  document.getElementById('tgtAudio').src = '/api/target_ref?target=' + encodeURIComponent(tgt);
   document.getElementById('s_med').value = (TARGET_DEFAULTS[tgt] || TARGET_DEFAULTS.Nahida).med;
+  const r = await fetch('/api/target_refs?target=' + encodeURIComponent(tgt));
+  CUR_REF_LIST = await r.json();
+  const box = document.getElementById('tgtRefChips');
+  box.innerHTML = CUR_REF_LIST.map((item, i) =>
+    `<button type="button" class="chip ${i===0?'active':''}" onclick="selectTargetRef(${i}, true)" title="${item.name}">#${i+1} (${item.dur_s}s)</button>`
+  ).join('');
+  selectTargetRef(0, false);
   updateCurve();
 }
 
@@ -598,6 +854,7 @@ function applyPreset() {
   else if (p === 'mora2')     { CURRENT_METHOD = 'mora_2level_spline'; set('s_mstep', 3.8); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
   else if (p === 'hybrid')    { CURRENT_METHOD = 'hybrid_mora'; set('s_mstep', 3.8); set('s_swing', 0.70); set('s_decl', 2.4); set('s_tail', 1.0); set('s_tempo', 1.00); document.getElementById('c_clamp').checked = true; }
   else if (p === 'raw')       { CURRENT_METHOD = 'no_method'; }
+  renderActiveFigures();
   updateCurve();
 }
 
@@ -1007,12 +1264,25 @@ async function loadLabResults() {
   renderTab('simple_f0', 'f0Summary', 'f0Cards', true);
 }
 
+function syncSliderLabels() {
+  for (const [sid, vid] of [
+    ['s_med','v_med'],['s_swing','v_swing'],['s_alift','v_alift'],['s_aknee','v_aknee'],
+    ['s_apow','v_apow'],['s_esag','v_esag'],['s_spow','v_spow'],['s_eexp','v_eexp'],
+    ['s_lref','v_lref'],['s_decl','v_decl'],['s_tail','v_tail'],['s_sm','v_sm'],
+    ['s_mstep','v_mstep'],['s_tempo','v_tempo'],
+  ]) {
+    document.getElementById(vid).textContent = document.getElementById(sid).value;
+  }
+}
+
 async function init() {
   const r = await fetch('/api/clips');
   CLIPS = await r.json();
   const sel = document.getElementById('clipSel');
   sel.innerHTML = CLIPS.map(c => `<option value="${c.id}">${c.label}</option>`).join('');
-  onTargetChange();
+  renderCheatSheetTab();
+  renderActiveFigures();
+  await onTargetChange();
   await loadClip();
   await loadLabResults();
 }
@@ -1067,11 +1337,29 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
                 cid = qs.get("clip", [next(iter(engine.clips))])[0]
                 self._send_bytes(wav_to_bytes(engine.clips[cid]["wav"]), "audio/wav")
                 return
+            if u.path == "/api/target_refs":
+                tgt = qs.get("target", ["Nahida"])[0]
+                bank = engine.target_ref_bank.get(tgt, [])
+                self._send_json([{"idx": x["idx"], "name": x["name"], "dur_s": x["dur_s"]} for x in bank])
+                return
             if u.path == "/api/target_ref":
                 tgt = qs.get("target", ["Nahida"])[0]
-                p = Path(engine.ref_single_wav.get(tgt, engine.ref_single_wav["Nahida"]))
+                idx_s = qs.get("idx", [None])[0]
+                bank = engine.target_ref_bank.get(tgt, [])
+                if idx_s is not None and bank:
+                    ri = max(0, min(len(bank) - 1, int(idx_s)))
+                    p = Path(bank[ri]["path"])
+                else:
+                    p = Path(engine.ref_single_wav.get(tgt, engine.ref_single_wav["Nahida"]))
                 self._send_bytes(p.read_bytes(), "audio/wav")
                 return
+            if u.path.startswith("/exp_v6_gal/"):
+                rel = u.path[len("/exp_v6_gal/"):]
+                fp = (EXP_V6_GAL_DIR / rel).resolve()
+                if str(fp).startswith(str(EXP_V6_GAL_DIR.resolve())) and fp.is_file():
+                    ctype = "image/png" if fp.suffix == ".png" else ("audio/wav" if fp.suffix == ".wav" else "application/octet-stream")
+                    self._send_bytes(fp.read_bytes(), ctype)
+                    return
             if u.path == "/api/lab_results":
                 rp = LAB_DIR / "results.json"
                 if rp.exists():
