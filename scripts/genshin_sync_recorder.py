@@ -609,9 +609,11 @@ HTML_PAGE = r"""<!doctype html>
 
     <span style="color:var(--muted); margin-left:6px;">Sync Mode:</span>
     <select id="syncMode">
-      <option value="listen_then_rec">1. Listen → 3-2-1 → Record (Zero Bleed! + Live Playhead)</option>
-      <option value="shadow_sim">2. 3-2-1 → Simultaneous Shadow (Headphones! Ref in Ears)</option>
-      <option value="manual">3. Manual Free Record (Space Start/Stop)</option>
+      <option value="shadow_sim" selected>1. Simultaneous Shadow: 3-2-1 → Listen + Speak Together</option>
+      <option value="preview_then_shadow">2. Preview Once → 3-2-1 → Listen + Speak Together</option>
+      <option value="shadow_instant">3. Instant Simultaneous Shadow (No Count-In)</option>
+      <option value="listen_then_rec">4. Listen → 3-2-1 → Record Silent (Zero Bleed)</option>
+      <option value="manual">5. Manual Free Record (Space Start/Stop)</option>
     </select>
 
     <span style="color:var(--muted);">Count-in:</span>
@@ -625,7 +627,14 @@ HTML_PAGE = r"""<!doctype html>
 
   <!-- Practice & Alignment Options Bar -->
   <div class="bar">
-    <label class="chk">Ref Vol: <input id="refVol" type="range" min="0.1" max="1.0" step="0.05" value="0.70" style="width:76px;"><span id="refVolLbl">70%</span></label>
+    <label class="chk">Ref Vol: <input id="refVol" type="range" min="0.05" max="1.0" step="0.05" value="0.65" style="width:76px;"><span id="refVolLbl">65%</span></label>
+    <label class="chk">Ref Ear:
+      <select id="refPan">
+        <option value="0">Both Ears</option>
+        <option value="-1">Left Ear Only</option>
+        <option value="1">Right Ear Only</option>
+      </select>
+    </label>
     <label class="chk">Practice Speed:
       <select id="refRate">
         <option value="1.0">1.00× (Real)</option>
@@ -633,7 +642,7 @@ HTML_PAGE = r"""<!doctype html>
         <option value="0.75">0.75× (Slow)</option>
       </select>
     </label>
-    <label class="chk"><input id="autoStop" type="checkbox" checked /> Auto-stop (ref + 0.6s)</label>
+    <label class="chk"><input id="autoStop" type="checkbox" checked /> Auto-stop (ref + 1.0s)</label>
     <label class="chk"><input id="alignOverlay" type="checkbox" checked /> Lag-align overlay</label>
     <label class="chk"><input id="livePitchChk" type="checkbox" checked /> Live pitch dot (+1 oct)</label>
     <label class="chk"><input id="curatedOnly" type="checkbox" checked /> Curated 2.2–6.5s</label>
@@ -697,7 +706,7 @@ HTML_PAGE = r"""<!doctype html>
       </div>
     </div>
 
-    <div id="statusLine" class="status-line">Ready — put on headphones for Mode 2 (Simultaneous Shadow), or use Mode 1 (Listen → 3-2-1 → Record) for 0% headphone bleed!</div>
+    <div id="statusLine" class="status-line">Ready — Simultaneous Shadow is ON by default! Press Space to hear the target in your ears and speak together (try "Left Ear Only" if you want one ear free).</div>
     <div class="keys">
       <span><kbd>Space</kbd> Start / Stop &amp; Save</span>
       <span><kbd>R</kbd> Play Target Ref</span>
@@ -1344,13 +1353,25 @@ async function runCountdown(beatMs) {
   for (const [lbl, freq] of [['3', 660], ['2', 660], ['1', 880]]) {
     if (state.phase !== 'countdown') { ov.classList.remove('show'); return false; }
     ov.textContent = lbl;
-    playBeep(freq, 0.08, 0.22);
+    playBeep(freq, 0.075, 0.20);
     await sleep(beatMs);
   }
   ov.textContent = 'GO!';
-  playBeep(1100, 0.06, 0.20);
-  setTimeout(() => ov.classList.remove('show'), 140);
+  setTimeout(() => ov.classList.remove('show'), 150);
   return state.phase === 'countdown';
+}
+
+function connectRefOutput(src, vol) {
+  const g = state.ctx.createGain();
+  g.gain.value = vol;
+  const panVal = parseFloat($('refPan')?.value || '0') || 0;
+  if (Math.abs(panVal) > 0.01 && state.ctx.createStereoPanner) {
+    const pan = state.ctx.createStereoPanner();
+    pan.pan.value = panVal;
+    src.connect(g); g.connect(pan); pan.connect(state.ctx.destination);
+  } else {
+    src.connect(g); g.connect(state.ctx.destination);
+  }
 }
 
 async function startOrStopRecording() {
@@ -1383,19 +1404,23 @@ async function startOrStopRecording() {
 
   const mode = $('syncMode').value;
   const beatMs = parseInt($('countInMs').value, 10) || 0;
+  const isSimultaneous = (mode === 'shadow_sim' || mode === 'preview_then_shadow' || mode === 'shadow_instant');
+  const needsPreview = (mode === 'listen_then_rec' || mode === 'preview_then_shadow');
+  const needsCountIn = (mode !== 'manual' && mode !== 'shadow_instant' && beatMs > 0);
   $('btnRec').classList.add('recording');
   $('btnRec').textContent = '■ Stop / Cancel (Space)';
 
-  // Mode 1: Listen once -> 3-2-1 -> Record in silence (0% bleed + live sweeping playhead!)
-  if (mode === 'listen_then_rec' && state.refAudioBuf) {
+  // Optional Preview pass before count-in (Mode 2 & Mode 4)
+  if (needsPreview && state.refAudioBuf) {
     state.phase = 'listen';
     updateTakeUI();
-    $('statusLine').textContent = `Listen carefully to ${state.curChar} first, then speak right on GO!`;
+    $('statusLine').textContent = mode === 'preview_then_shadow'
+      ? `Previewing ${state.curChar} once — after 3-2-1 she plays AGAIN while you speak together!`
+      : `Listen carefully to ${state.curChar} first, then speak right on GO!`;
     await new Promise((resolve) => {
       const src = state.ctx.createBufferSource();
       src.buffer = state.refAudioBuf;
-      const g = state.ctx.createGain(); g.gain.value = parseFloat($('refVol').value) || 0.7;
-      src.connect(g); g.connect(state.ctx.destination);
+      connectRefOutput(src, parseFloat($('refVol').value) || 0.65);
       const tStart = state.ctx.currentTime;
       src.start(tStart);
       state.activeSources.push(src);
@@ -1410,11 +1435,11 @@ async function startOrStopRecording() {
       src.onended = () => { state.playheadT = -1; drawCanvas(); resolve(); };
     });
     if (state.phase !== 'listen') return;
-    await sleep(180);
+    await sleep(160);
   }
 
-  // Count-in for Mode 1 & Mode 2
-  if (mode !== 'manual' && beatMs > 0) {
+  // Count-in (silent on GO so zero beep enters mic!)
+  if (needsCountIn) {
     const ok = await runCountdown(beatMs);
     if (!ok) return;
   }
@@ -1428,24 +1453,22 @@ async function startOrStopRecording() {
   $('btnRec').textContent = '■ Stop & Save (Space)';
   updateTakeUI();
 
-  // Mode 2: Simultaneous Shadow -> play Target reference right on GO!
-  if (mode === 'shadow_sim' && state.refAudioBuf) {
+  // Simultaneous Shadow modes -> play Target reference in ears RIGHT NOW while recording!
+  if (isSimultaneous && state.refAudioBuf) {
     const src = state.ctx.createBufferSource();
     src.buffer = state.refAudioBuf;
-    const g = state.ctx.createGain();
-    g.gain.value = parseFloat($('refVol').value) || 0.7;
-    src.connect(g); g.connect(state.ctx.destination);
+    connectRefOutput(src, parseFloat($('refVol').value) || 0.65);
     src.start(state.ctx.currentTime);
     state.activeSources.push(src);
-    $('statusLine').textContent = `Shadowing ${state.curChar} live — follow the sweeping cursor!`;
+    $('statusLine').textContent = `🎧 Simultaneous Shadowing ${state.curChar} — listen & speak together!`;
   } else {
     $('statusLine').textContent = `Recording ${state.curChar}/${state.curStem} — follow the sweeping cursor!`;
   }
 
-  // Optional auto-stop slightly after reference clip duration
+  // Optional auto-stop generously after reference clip duration (+1.0s for natural shadowing lag)
   if (state.autoStopTimer) clearTimeout(state.autoStopTimer);
   if (mode !== 'manual' && $('autoStop').checked && state.refFeat?.dur_s) {
-    const stopMs = Math.round((state.refFeat.dur_s + 0.60) * 1000);
+    const stopMs = Math.round((state.refFeat.dur_s + 1.00) * 1000);
     state.autoStopTimer = setTimeout(() => {
       if (state.phase === 'recording') finishRecording();
     }, stopMs);
@@ -1518,7 +1541,21 @@ function goNextEmpty() {
 // Event wiring
 $('btnInitMic').onclick = () => initMic($('micSelect').value || null).catch(e => $('statusLine').textContent = String(e));
 $('micSelect').onchange = () => initMic($('micSelect').value).catch(e => $('statusLine').textContent = String(e));
-$('refVol').oninput = () => { $('refVolLbl').textContent = Math.round(parseFloat($('refVol').value) * 100) + '%'; };
+$('refVol').oninput = () => {
+  $('refVolLbl').textContent = Math.round(parseFloat($('refVol').value) * 100) + '%';
+  localStorage.setItem('sync_ref_vol', $('refVol').value);
+};
+$('syncMode').onchange = () => localStorage.setItem('sync_mode', $('syncMode').value);
+$('refPan').onchange = () => localStorage.setItem('sync_ref_pan', $('refPan').value);
+$('countInMs').onchange = () => localStorage.setItem('sync_count_ms', $('countInMs').value);
+// Restore user preferences
+if (localStorage.getItem('sync_mode')) $('syncMode').value = localStorage.getItem('sync_mode');
+if (localStorage.getItem('sync_ref_pan')) $('refPan').value = localStorage.getItem('sync_ref_pan');
+if (localStorage.getItem('sync_count_ms')) $('countInMs').value = localStorage.getItem('sync_count_ms');
+if (localStorage.getItem('sync_ref_vol')) {
+  $('refVol').value = localStorage.getItem('sync_ref_vol');
+  $('refVolLbl').textContent = Math.round(parseFloat($('refVol').value) * 100) + '%';
+}
 $('curatedOnly').onchange = applyFilter;
 $('alignOverlay').onchange = drawCanvas;
 $('searchBox').oninput = applyFilter;
