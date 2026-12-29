@@ -735,6 +735,7 @@ STUDIO_HTML = r"""<!doctype html>
     <img src="/pgt/parallel_gt_autopsy.png" style="max-width:100%; border-radius:8px; margin-top:6px; background:#fff;" onerror="this.style.display='none'">
   </div>
   <div id="pgtAutopsy"></div>
+  <div id="pgtPhysics"></div>
   <div id="pgtSummary"></div>
   <div id="pgtCards"></div>
 </div>
@@ -1747,6 +1748,37 @@ async function loadParallelGTResults() {
     html += '</div></div>';
   });
   document.getElementById('pgtCards').innerHTML = html;
+
+  // Render Pure-Physics Softness & Breathiness Autopsy section (00132 zoom + 6 controlled F0/UV probes!)
+  const pr = await fetch('/api/pgt_physics');
+  const pd = await pr.json();
+  const probes = pd.probes || [];
+  if (probes.length) {
+    const byStem = {};
+    probes.forEach(x => { (byStem[x.stem] ||= []).push(x); });
+    let phtml = `<div class="card" style="margin-bottom:14px;">
+      <b>🔬 Physical &amp; Acoustic Domain-Knowledge Autopsy: "Soft/Kind/Sigh-Like" vs "Strict/Harsh" (Zero Neural Training!)</b>
+      <div class="sub" style="margin-bottom:8px;">Frame-by-frame zoom on <b>00132 (これ、あなたも使えるわよね。)</b> + 27-clip physical fingerprint + 6 pure-physics F0/UV probes (fixed Real Nahida <code>c_ref</code>) including the <b>Macro (&lt;2.2 Hz) vs Micro (&gt;2.2 Hz) F0 Smoking-Gun Split</b>!</div>
+      <img src="/pgt/physics/clip_00132_softness_zoom.png" style="max-width:100%; border-radius:8px; margin:6px 0 12px; background:#fff;" onerror="this.style.display='none'">
+      <img src="/pgt/physics/population_softness_physics.png" style="max-width:100%; border-radius:8px; margin:6px 0 14px; background:#fff;" onerror="this.style.display='none'">`;
+    Object.keys(byStem).sort().forEach(st => {
+      const grp = byStem[st];
+      phtml += `<div style="margin-top:10px; border-top:1px solid var(--border); padding-top:10px;">
+        <div style="margin-bottom:6px;"><b style="color:#f472b6;">Pure-Physics F0/UV Probes — Clip ${st}</b> &nbsp;<span style="color:#fde68a;font-size:12px;">${grp[0].text}</span></div>
+        <div class="ctrl-grid">`;
+      grp.forEach(it => {
+        const col = it.variant.includes('oracle') ? '#f472b6' : (it.variant.includes('macro_nahida') || it.variant.includes('pure_physics') ? '#34d399' : '#38bdf8');
+        phtml += `<div class="take-item">
+          <div style="font-weight:700; font-size:11.5px; color:${col};">${it.variant}</div>
+          <div style="font-size:10.5px; color:#94a3b8; margin:3px 0;">${it.desc}</div>
+          <audio controls preload="none" src="/pgt/physics/wavs/${it.wav}"></audio>
+        </div>`;
+      });
+      phtml += '</div></div>';
+    });
+    phtml += '</div>';
+    document.getElementById('pgtPhysics').innerHTML = phtml;
+  }
 }
 
 function syncSliderLabels() {
@@ -1845,6 +1877,14 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
                     ctype = "image/png" if fp.suffix == ".png" else ("audio/wav" if fp.suffix == ".wav" else "application/octet-stream")
                     self._send_bytes(fp.read_bytes(), ctype)
                     return
+            if u.path == "/api/pgt_physics":
+                pp = PARALLEL_GT_DIR / "physics" / "physics_probes.json"
+                sp = PARALLEL_GT_DIR / "physics" / "softness_physics.json"
+                self._send_json({
+                    "probes": json.loads(pp.read_text(encoding="utf-8")) if pp.exists() else [],
+                    "stats": json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else None,
+                })
+                return
             if u.path == "/api/pgt_results":
                 rp = PARALLEL_GT_DIR / "results.json"
                 fp = PARALLEL_GT_DIR / "forensics.json"

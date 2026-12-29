@@ -1,0 +1,128 @@
+[
+  {
+    "stem": "00132",
+    "text": "これ、あなたも使えるわよね。",
+    "variant": "phys_00_oracle_02_nahida_f0_uv",
+    "wav": "phys_00_oracle_02_nahida_f0_uv_00132.wav",
+    "desc": "Oracle Soft & Kind: Real Nahida F0 + Real Nahida UV"
+  },
+  {
+    "stem": "00132",
+    "text": "これ、あなたも使えるわよね。",
+    "variant": "phys_01_harsh_04_user_f0_uv",
+    "wav": "phys_01_harsh_04_user_f0_uv_00132.wav",
+    "desc": "Strict & Harsh Baseline: Your Sculpted F0 + Your UV"
+  },
+  {
+    "stem": "00132",
+    "text": "これ、あなたも使えるわよね。",
+    "variant": "phys_02_user_f0_plus_nahida_uv",
+    "wav": "phys_02_user_f0_plus_nahida_uv_00132.wav",
+    "desc": "UV-Only Fix: Your F0 + Nahida UV (unvoices her sighs!)"
+  },
+  {
+    "stem": "00132",
+    "text": "これ、あなたも使えるわよね。",
+    "variant": "phys_03_macro_nahida_micro_user",
+    "wav": "phys_03_macro_nahida_micro_user_00132.wav",
+    "desc": "Smoking Gun A: Nahida MACRO melody (<2.2Hz) + Your MICRO"
+  },
+  {
+    "stem": "00132",
+    "text": "これ、あなたも使えるわよね。",
+    "variant": "phys_04_macro_user_micro_nahida",
+    "wav": "phys_04_macro_user_micro_nahida_00132.wav",
+    "desc": "Smoking Gun B: Your MACRO melody (<2.2Hz) + Nahida MICRO"
+  },
+  {
+    "stem": "00132",
+    "text": "これ、あなたも使えるわよね。",
+    "variant": "phys_05_pure_physics_softened_f0",
+    "wav": "phys_05_pure_physics_softened_f0_00132.wav",
+    "desc": "Pure Physics Softening of YOUR F0 (slew-limit + 55ms scoop + soft clause float, ZERO Nahida F0!)"
+  },
+  {
+    "stem": "00189",
+    "text": "そう。何か知りたいことでもあるの？",
+    "variant": "phys_00_oracle_02_nahida_f0_uv",
+    "wav": "phys_00_oracle_02_nahida_f0_uv_00189.wav",
+    "desc": "Oracle Soft & Kind: Real Nahida F0 + Real Nahida UV"
+  },
+  {
+    "stem": "00189",
+    "text": "そう。何か知りたいことでもあるの？",
+    "variant": "phys_01_harsh_04_user_f0_uv",
+    "wav": "phys_01_harsh_04_user_f0_uv_00189.wav",
+    "desc": "Strict & Harsh Baseline: Your Sculpted F0 + Your UV"
+  },
+  {
+    "stem": "00189",
+    "text": "そう。何か知りたいことでもあるの？",
+    "variant": "phys_02_user_f0_plus_nahida_uv",
+    "wav": "phys_02_user_f0_plus_nahida_uv_00189.wav",
+    "desc": "UV-Only Fix: Your F0 + Nahida UV (unvoices her sighs!)"
+  },
+  {
+    "stem": "00189",
+    "text": "そう。何か知りたいことでもあるの？",
+    "variant": "phys_03_macro_nahida_micro_user",
+    "wav": "phys_03_macro_nahida_micro_user_00189.wav",
+    "desc": "Smoking Gun A: Nahida MACRO melody (<2.2Hz) + Your MICRO"
+  },
+  {
+    "stem": "00189",
+    "text": "そう。何か知りたいことでもあるの？",
+    "variant": "phys_04_macro_user_micro_nahida",
+    "wav": "phys_04_macro_user_micro_nahida_00189.wav",
+    "desc": "Smoking Gun B: Your MACRO melody (<2.2Hz) + Nahida MICRO"
+  },
+  {
+    "stem": "00189",
+    "text": "そう。何か知りたいことでもあるの？",
+    "variant": "phys_05_pure_physics_softened_f0",
+    "wav": "phys_05_pure_physics_softened_f0_00189.wav",
+    "desc": "Pure Physics Softening of YOUR F0 (slew-limit + 55ms scoop + soft clause float, ZERO Nahida F0!)"
+  },
+  {
+    "stem": "00030",
+    "text": "しかも、今もまだ集めているんでしょ？",
+    "variant": "phys_00_oracle_02_nahida_f0_uv",
+    "wav": "phys_00_oracle_02_nahida_f0_uv_00030.wav",
+    "desc": "Oracle Soft & Kind: Real Nahida F0 + Real Nahida UV"
+  },
+  {
+    "stem": "00030",
+    "text": "しかも、今もまだ集めているんでしょ？",
+    "variant": "phys_01_harsh_04_user_f0_uv",
+    "wav": "phys_01_harsh_04_user_f0_uv_00030.wav",
+    "desc": "Strict & Harsh Baseline: Your Sculpted F0 + Your UV"
+  },
+  {
+    "stem": "00030",
+    "text": "しかも、今もまだ集めているんでしょ？",
+    "variant": "phys_02_user_f0_plus_nahida_uv",
+    "wav": "phys_02_user_f0_plus_nahida_uv_00030.wav",
+    "desc": "UV-Only Fix: Your F0 + Nahida UV (unvoices her sighs!)"
+  },
+  {
+    "stem": "00030",
+    "text": "しかも、今もまだ集めているんでしょ？",
+    "variant": "phys_03_macro_nahida_micro_user",
+    "wav": "phys_03_macro_nahida_micro_user_00030.wav",
+    "desc": "Smoking Gun A: Nahida MACRO melody (<2.2Hz) + Your MICRO"
+  },
+  {
+    "stem": "00030",
+    "text": "しかも、今もまだ集めているんでしょ？",
+    "variant": "phys_04_macro_user_micro_nahida",
+    "wav": "phys_04_macro_user_micro_nahida_00030.wav",
+    "desc": "Smoking Gun B: Your MACRO melody (<2.2Hz) + Nahida MICRO"
+  },
+  {
+    "stem": "00030",
+    "text": "しかも、今もまだ集めているんでしょ？",
+    "variant": "phys_05_pure_physics_softened_f0",
+    "wav": "phys_05_pure_physics_softened_f0_00030.wav",
+    "desc": "Pure Physics Softening of YOUR F0 (slew-limit + 55ms scoop + soft clause float, ZERO Nahida F0!)"
+  }
+]

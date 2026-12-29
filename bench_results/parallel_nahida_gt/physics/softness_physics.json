@@ -1,0 +1,92 @@
+{
+  "f0_physics": {
+    "voiced_frac": {
+      "real_nahida": 0.65,
+      "user_raw_shadow": 0.69,
+      "user_sculpted_04": 0.76
+    },
+    "slew_abs_med_st_s": {
+      "real_nahida": 18.8,
+      "user_raw_shadow": 14.26,
+      "user_sculpted_04": 13.25
+    },
+    "slew_abs_p90_st_s": {
+      "real_nahida": 57.43,
+      "user_raw_shadow": 55.36,
+      "user_sculpted_04": 52.44
+    },
+    "fall_p10_st_s": {
+      "real_nahida": -46.28,
+      "user_raw_shadow": -42.03,
+      "user_sculpted_04": -38.63
+    },
+    "rise_p90_st_s": {
+      "real_nahida": 34.5,
+      "user_raw_shadow": 29.67,
+      "user_sculpted_04": 28.07
+    },
+    "curv_abs_p90_st_s2": {
+      "real_nahida": 2566.2,
+      "user_raw_shadow": 2648.59,
+      "user_sculpted_04": 3321.32
+    },
+    "onset_slope_med_st_s": {
+      "real_nahida": -7.08,
+      "user_raw_shadow": -16.9,
+      "user_sculpted_04": -8.99
+    },
+    "onset_pos_scoop_pct": {
+      "real_nahida": 35.8,
+      "user_raw_shadow": 29.71,
+      "user_sculpted_04": 35.11
+    },
+    "clause_end_slope_med_st_s": {
+      "real_nahida": 3.68,
+      "user_raw_shadow": 1.04,
+      "user_sculpted_04": 1.29
+    },
+    "clause_end_gentle_pct": {
+      "real_nahida": 66.05,
+      "user_raw_shadow": 71.79,
+      "user_sculpted_04": 77.78
+    }
+  },
+  "glottal_breath_physics": {
+    "tilt_voiced_med_db": {
+      "real_nahida": 23.48,
+      "user_shadow": 26.252
+    },
+    "air_flat_voiced_med": {
+      "real_nahida": 0.229,
+      "user_shadow": 0.26
+    },
+    "air_flat_voiced_p90": {
+      "real_nahida": 0.364,
+      "user_shadow": 0.496
+    },
+    "attack_sharp_med_db_100ms": {
+      "real_nahida": 230.498,
+      "user_shadow": 88.665
+    },
+    "attack_sharp_p90_db_100ms": {
+      "real_nahida": 379.704,
+      "user_shadow": 129.357
+    },
+    "num_sigh_releases": {
+      "real_nahida": 4.148,
+      "user_shadow": 3.111
+    },
+    "mean_sigh_tail_ms": {
+      "real_nahida": 56.329,
+      "user_shadow": 49.464
+    },
+    "total_sigh_ms": {
+      "real_nahida": 230.716,
+      "user_shadow": 149.728
+    }
+  },
+  "uv_mismatch_pct": {
+    "user_voiced_when_nahida_unvoiced_sigh": 16.67,
+    "nahida_voiced_when_user_unvoiced": 2.69
+  }
+}
