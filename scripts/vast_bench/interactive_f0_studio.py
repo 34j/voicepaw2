@@ -735,7 +735,7 @@ STUDIO_HTML = r"""<!doctype html>
     <img src="/pgt/parallel_gt_autopsy.png" style="max-width:100%; border-radius:8px; margin-top:6px; background:#fff;" onerror="this.style.display='none'">
   </div>
   <div id="pgtAutopsy"></div>
-  <div id="pgtEffort"></div>
+  <div id="pgtCube"></div>
   <div id="pgtPhysics"></div>
   <div id="pgtSummary"></div>
   <div id="pgtCards"></div>
@@ -1750,52 +1750,69 @@ async function loadParallelGTResults() {
   });
   document.getElementById('pgtCards').innerHTML = html;
 
-  // Render Non-ML Vocal Effort & 4-Layer Style Decomposition section (00030 Shikamo/Ima + 24 clips!)
-  const er = await fetch('/api/pgt_effort');
-  const ed = await er.json();
-  if (ed && ed.effort_params) {
-    const ep = ed.effort_params;
-    const ev = ed.method_eval_val7 || {};
-    const rows = ed.synth_rows || [];
-    let ehtml = `<div class="card" style="margin-bottom:14px;">
-      <b>🎯 Non-ML Vocal-Effort Transfer &amp; 4-Layer Expression Decomposition (Zero Neural Nets!)</b>
-      <div class="sub" style="margin-bottom:8px;">Empirical Laryngeal Law (20 train clips): <b>LOW register = ${ep.g_lo}×</b> (warm Nahida floor) vs <b>HIGH register = ${ep.g_hi}×</b> (effortless soprano expansion — <b>44% steeper above median!</b>). Tested strictly on 7 UNSEEN clips (cuts high-register bias <code>-2.17 st → -1.49 st</code> and beats the neural Conv-MLP <code>2.51 st</code> vs <code>2.96 st</code>!).</div>
-      <div style="font-size:12.5px; color:#93c5fd; font-weight:700; margin-top:6px;">Simultaneous 4-Variable Geometry: (Pitch_you, Loudness_you) ↔ (Pitch_Nahida, Loudness_Nahida)</div>
+  // Render 4-Way Pitch & Loudness Geometry + Full 2^3 = 8 Factorial Probe Cube (00014, 00132, 00189, 00030!)
+  const cr = await fetch('/api/pgt_cube');
+  const cd = await cr.json();
+  if (cd && cd.records && cd.records.length) {
+    const kl = cd.kotoba_loudness_reaction || [];
+    const me = cd.factorial_main_effects || {};
+    const csum = cd.code_summary || [];
+    let chtml = `<div class="card" style="margin-bottom:14px;">
+      <b>🧊 Full 2³ = 8 Factorial Probe Cube (Content × Pitch × Loudness RMS) + Kotoba Loudness Test</b>
+      <div class="sub" style="margin-bottom:8px;">Every single combination of <code>(Content c, Pitch F0/UV, Loudness RMS) ∈ {Nahida (N), User (U)}³</code> with <code>drop_rms_infer=False</code> — PLUS <b>8_UNN_prekotoba_env</b> (dynamically loudness-matching your waveform to Nahida <i>BEFORE</i> Kotoba)!</div>
+      <div style="font-size:12.5px; color:#93c5fd; font-weight:700; margin-top:4px;">1. Simultaneous 4-Variable Geometry: (Pitch_you, Loudness_you) ↔ (Pitch_Nahida, Loudness_Nahida)</div>
       <img src="/pgt/pitch_loudness_4way/pitch_loudness_4way_geometry.png" style="max-width:100%; border-radius:8px; margin:6px 0 10px; background:#fff;" onerror="this.style.display='none'">
       <img src="/pgt/pitch_loudness_4way/pitch_loudness_4way_timeseries.png" style="max-width:100%; border-radius:8px; margin:6px 0 12px; background:#fff;" onerror="this.style.display='none'">
-      <div style="font-size:12.5px; color:#93c5fd; font-weight:700; margin-top:6px;">Empirical Vocal-Effort Curve &amp; 00030 Shikamo / Ima Breakdown</div>
-      <img src="/pgt/effort_nonml/vocal_effort_and_00030.png" style="max-width:100%; border-radius:8px; margin:6px 0 12px; background:#fff;" onerror="this.style.display='none'">`;
-    const byStemE = {};
-    rows.forEach(x => { (byStemE[x.stem] ||= []).push(x); });
-    ['00030', '00132', '00189'].forEach(st => {
-      const grp = byStemE[st];
-      if (!grp) return;
-      const pureF0 = grp.filter(x => x.mode === 'pure_f0_on_cref');
-      const e2e = grp.filter(x => x.mode === 'e2e_user_voice');
-      ehtml += `<div style="margin-top:10px; border-top:1px solid var(--border); padding-top:10px;">
-        <div style="margin-bottom:6px;"><b style="color:#34d399;">Non-ML Effort Translation — Clip ${st}</b> &nbsp;<span style="color:#fde68a;font-size:12px;">${grp[0].text}</span></div>
-        <div style="font-size:11px; color:#93c5fd; margin-bottom:4px;">A. Pure F0/UV Effect (Fixed Real Nahida c_ref):</div>
-        <div class="ctrl-grid">`;
-      pureF0.forEach(it => {
-        const col = it.variant.includes('05_') || it.variant.includes('01_') ? '#34d399' : '#38bdf8';
-        ehtml += `<div class="take-item">
-          <div style="font-weight:700; font-size:11.5px; color:${col};">${it.variant}</div>
-          <div style="font-size:10.5px; color:#94a3b8; margin:3px 0;">${it.desc}</div>
-          <audio controls preload="none" src="/pgt/effort_nonml/wavs/${it.wav}"></audio>
-        </div>`;
-      });
-      ehtml += `</div><div style="font-size:11px; color:#f472b6; margin:8px 0 4px;">B. Zero-Cheat End-to-End (YOUR Voice via exp_v6 + Non-ML Effort F0):</div><div class="ctrl-grid">`;
-      e2e.forEach(it => {
-        ehtml += `<div class="take-item">
-          <div style="font-weight:700; font-size:11.5px; color:#f472b6;">${it.variant} (E2E)</div>
-          <div style="font-size:10.5px; color:#94a3b8; margin:3px 0;">${it.desc}</div>
-          <audio controls preload="none" src="/pgt/effort_nonml/wavs/${it.wav}"></audio>
-        </div>`;
-      });
-      ehtml += '</div></div>';
+      <div style="font-size:12.5px; color:#93c5fd; font-weight:700; margin-top:6px;">2. Exact 2³ = 8 Factorial Results &amp; 3-Way Main Effects (ANOVA)</div>
+      <img src="/pgt/cube_2x2x2/cube_2x2x2_summary.png" style="max-width:100%; border-radius:8px; margin:6px 0 10px; background:#fff;" onerror="this.style.display='none'">
+      <table><tr><th>Code</th><th>Content c</th><th>Pitch F0/UV</th><th>Loudness RMS</th><th>4-Clip SimT ↑</th><th>4-Clip AntiM ↑</th><th>4-Clip CER ↓</th><th>00014 SimT / AntiM / CER</th><th>Description</th></tr>`;
+    csum.forEach(r => {
+      const hl = r.code.startsWith('8_') ? ' style="background:rgba(16,185,129,0.16);"' : (r.code === '0_NNN' ? ' style="background:#0f172a;"' : '');
+      chtml += `<tr${hl}><td><b>${r.code}</b></td><td>${r.axis_c}</td><td>${r.axis_f0}</td><td>${r.axis_rms}</td><td><b>${r.sim_tgt.toFixed(3)}</b></td><td><b>${r.anti_male>=0?'+':''}${r.anti_male.toFixed(3)}</b></td><td><b>${r.cer_pct.toFixed(1)}%</b></td><td>${r.clip_00014_sim_tgt.toFixed(3)} / ${r.clip_00014_anti_male>=0?'+':''}${r.clip_00014_anti_male.toFixed(3)} / ${r.clip_00014_cer_pct.toFixed(1)}%</td><td style="font-size:11px;color:#cbd5e1;">${r.desc}</td></tr>`;
     });
-    ehtml += '</div>';
-    document.getElementById('pgtEffort').innerHTML = ehtml;
+    chtml += '</table>';
+
+    // Kotoba Loudness-Reaction Table
+    if (kl.length) {
+      chtml += `<div style="font-size:12px; color:#fde68a; font-weight:700; margin-top:12px;">3. Does Kotoba-v2 React to Sound Loudness? (Global −12 dB vs Dynamic Envelope Warp BEFORE Kotoba)</div>
+      <table><tr><th>Clip</th><th>Global −12 dB self_cos</th><th>Dynamic Env (You→Nah) self_cos</th><th>On |ΔL|&gt;4dB Frames</th><th>Cos(User, Nahida) Raw → After Env</th></tr>`;
+      kl.forEach(x => {
+        chtml += `<tr><td><b>${x.stem}</b></td><td>${x.self_cos_global_m12dB}</td><td>${x.self_cos_dyn_env_user_to_nah}</td><td>${x.self_cos_dyn_env_on_big_gap ?? '-'}</td><td>${x.cos_to_nahida_raw_user} → <b>${x.cos_to_nahida_after_dyn_env}</b> (${x.delta_cos_toward_nahida>=0?'+':''}${x.delta_cos_toward_nahida})</td></tr>`;
+      });
+      chtml += '</table>';
+    }
+
+    const byStemC = {};
+    cd.records.forEach(x => { (byStemC[x.stem] ||= []).push(x); });
+    ['00014', '00132', '00189', '00030'].forEach(st => {
+      const grp = byStemC[st];
+      if (!grp) return;
+      chtml += `<div style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px;">
+        <div style="margin-bottom:6px;"><b style="color:#34d399;">2³ = 8 Factorial Cube — Clip ${st}</b> &nbsp;<span style="color:#fde68a;font-size:12px;">${grp[0].text}</span></div>
+        <div class="row" style="margin-bottom:8px;">
+          <div style="flex:1;"><label>YOUR SHADOWED RECORDING</label><audio controls preload="none" src="/pgt/cube_2x2x2/wavs/src_user_${st}.wav"></audio></div>
+          <div style="flex:1;"><label>GROUND-TRUTH REAL NAHIDA</label><audio controls preload="none" src="/pgt/cube_2x2x2/wavs/gt_real_nahida_${st}.wav"></audio></div>
+        </div>
+        <div class="ctrl-grid">`;
+      grp.forEach(it => {
+        const m = it.metrics || {};
+        const col = it.code.startsWith('8_') ? '#34d399' : (it.code === '0_NNN' ? '#f472b6' : '#38bdf8');
+        chtml += `<div class="take-item">
+          <div style="font-weight:700; font-size:12px; color:${col};">${it.code} <span style="font-weight:400;color:#94a3b8;">[c:${it.axis_c} · F0:${it.axis_f0} · RMS:${it.axis_rms}]</span></div>
+          <div style="font-size:11px; color:#cbd5e1; margin:3px 0;">
+            <span class="badge">AntiM ${(m.anti_male_margin||0)>=0?'+':''}${(m.anti_male_margin||0).toFixed(2)}</span>
+            <span class="badge">SimT ${(m.sim_tgt||0).toFixed(2)}</span>
+            <span class="badge">CER ${((m.cer||0)*100).toFixed(1)}%</span>
+            <span class="badge">flat ${(m.flat_1_4k||0).toFixed(3)}</span>
+          </div>
+          <div style="font-size:10.5px; color:#94a3b8; margin-bottom:4px;">${it.desc}</div>
+          <audio controls preload="none" src="/pgt/cube_2x2x2/wavs/${it.wav}"></audio>
+        </div>`;
+      });
+      chtml += '</div></div>';
+    });
+    chtml += '</div>';
+    document.getElementById('pgtCube').innerHTML = chtml;
   }
 
   // Render Pure-Physics Softness & Breathiness Autopsy section (00132 zoom + 6 controlled F0/UV probes!)
@@ -1926,9 +1943,9 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
                     ctype = "image/png" if fp.suffix == ".png" else ("audio/wav" if fp.suffix == ".wav" else "application/octet-stream")
                     self._send_bytes(fp.read_bytes(), ctype)
                     return
-            if u.path == "/api/pgt_effort":
-                ep = PARALLEL_GT_DIR / "effort_nonml" / "effort_nonml_results.json"
-                self._send_json(json.loads(ep.read_text(encoding="utf-8")) if ep.exists() else {})
+            if u.path == "/api/pgt_cube":
+                cp = PARALLEL_GT_DIR / "cube_2x2x2" / "cube_2x2x2_results.json"
+                self._send_json(json.loads(cp.read_text(encoding="utf-8")) if cp.exists() else {})
                 return
             if u.path == "/api/pgt_physics":
                 pp = PARALLEL_GT_DIR / "physics" / "physics_probes.json"
