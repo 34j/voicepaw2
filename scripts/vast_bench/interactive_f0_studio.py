@@ -1760,6 +1760,10 @@ async function loadParallelGTResults() {
     let ehtml = `<div class="card" style="margin-bottom:14px;">
       <b>🎯 Non-ML Vocal-Effort Transfer &amp; 4-Layer Expression Decomposition (Zero Neural Nets!)</b>
       <div class="sub" style="margin-bottom:8px;">Empirical Laryngeal Law (20 train clips): <b>LOW register = ${ep.g_lo}×</b> (warm Nahida floor) vs <b>HIGH register = ${ep.g_hi}×</b> (effortless soprano expansion — <b>44% steeper above median!</b>). Tested strictly on 7 UNSEEN clips (cuts high-register bias <code>-2.17 st → -1.49 st</code> and beats the neural Conv-MLP <code>2.51 st</code> vs <code>2.96 st</code>!).</div>
+      <div style="font-size:12.5px; color:#93c5fd; font-weight:700; margin-top:6px;">Simultaneous 4-Variable Geometry: (Pitch_you, Loudness_you) ↔ (Pitch_Nahida, Loudness_Nahida)</div>
+      <img src="/pgt/pitch_loudness_4way/pitch_loudness_4way_geometry.png" style="max-width:100%; border-radius:8px; margin:6px 0 10px; background:#fff;" onerror="this.style.display='none'">
+      <img src="/pgt/pitch_loudness_4way/pitch_loudness_4way_timeseries.png" style="max-width:100%; border-radius:8px; margin:6px 0 12px; background:#fff;" onerror="this.style.display='none'">
+      <div style="font-size:12.5px; color:#93c5fd; font-weight:700; margin-top:6px;">Empirical Vocal-Effort Curve &amp; 00030 Shikamo / Ima Breakdown</div>
       <img src="/pgt/effort_nonml/vocal_effort_and_00030.png" style="max-width:100%; border-radius:8px; margin:6px 0 12px; background:#fff;" onerror="this.style.display='none'">`;
     const byStemE = {};
     rows.forEach(x => { (byStemE[x.stem] ||= []).push(x); });

@@ -1,0 +1,170 @@
+{
+  "n_joint_voiced_frames": 5274,
+  "global_medians_hz": {
+    "you_hz": 113.0,
+    "nahida_hz": 285.4
+  },
+  "corr_4x4": [
+    [
+      1.0,
+      0.243,
+      0.605,
+      0.139
+    ],
+    [
+      0.243,
+      1.0,
+      0.135,
+      0.713
+    ],
+    [
+      0.605,
+      0.135,
+      1.0,
+      0.103
+    ],
+    [
+      0.139,
+      0.713,
+      0.103,
+      1.0
+    ]
+  ],
+  "spearman_4x4": [
+    [
+      1.0,
+      0.278,
+      0.674,
+      0.169
+    ],
+    [
+      0.278,
+      1.0,
+      0.183,
+      0.651
+    ],
+    [
+      0.674,
+      0.183,
+      1.0,
+      0.164
+    ],
+    [
+      0.169,
+      0.651,
+      0.164,
+      1.0
+    ]
+  ],
+  "corr_4x4_within_clip": [
+    [
+      1.0,
+      0.291,
+      0.683,
+      0.146
+    ],
+    [
+      0.291,
+      1.0,
+      0.216,
+      0.713
+    ],
+    [
+      0.683,
+      0.216,
+      1.0,
+      0.131
+    ],
+    [
+      0.146,
+      0.713,
+      0.131,
+      1.0
+    ]
+  ],
+  "key_correlations": {
+    "r(F0_you, L_you) [intra-you]": 0.243,
+    "r(F0_nahida, L_nahida) [intra-nahida]": 0.103,
+    "r(F0_you, F0_nahida) [pitch-pitch]": 0.605,
+    "r(F0_you, F0_nahida) [within-clip]": 0.683,
+    "r(L_you, L_nahida) [loud-loud]": 0.713,
+    "r(L_you, F0_nahida) [raw]": 0.135,
+    "partial r(L_you, F0_nahida | F0_you)": -0.015,
+    "r(F0_you, L_nahida) [raw]": 0.139,
+    "partial r(F0_you, L_nahida | L_you)": -0.051,
+    "partial r(F0_you, L_you | F0_nahida)": 0.204,
+    "partial r(F0_nahida, L_nahida | F0_you)": 0.024
+  },
+  "intra_speaker_physics": {
+    "you": {
+      "dL_dF_low_db_per_st": 0.614,
+      "dL_dF_high_db_per_st": 0.455,
+      "mean_L_by_F0_quartile_db": [
+        -1.59,
+        0.82,
+        0.19,
+        1.91
+      ],
+      "mean_F0_by_L_quartile_st": [
+        -1.3,
+        -0.85,
+        0.22,
+        1.35
+      ],
+      "std_F0_st": 3.4,
+      "std_L_db": 5.53
+    },
+    "nahida": {
+      "dL_dF_low_db_per_st": 0.512,
+      "dL_dF_high_db_per_st": -0.199,
+      "mean_L_by_F0_quartile_db": [
+        -3.07,
+        -1.56,
+        -0.07,
+        -1.7
+      ],
+      "mean_F0_by_L_quartile_st": [
+        -0.12,
+        -0.8,
+        0.47,
+        1.1
+      ],
+      "std_F0_st": 3.53,
+      "std_L_db": 6.95
+    }
+  },
+  "linear_2x2_map": {
+    "F0_nahida_eq": "+0.632*F0_you -0.008*L_you +0.254",
+    "L_nahida_eq": "-0.075*F0_you +0.908*L_you -1.913",
+    "R2_F0_from_F0_only": 0.367,
+    "R2_F0_from_F0_and_L": 0.367,
+    "R2_L_from_L_only": 0.509,
+    "R2_L_from_F0_and_L": 0.51
+  },
+  "cca_modes": [
+    {
+      "mode": 1,
+      "canonical_corr": 0.717,
+      "you_weights_[zF0, zL]": [
+        0.078,
+        0.978
+      ],
+      "nahida_weights_[zF0, zL]": [
+        0.151,
+        0.973
+      ]
+    },
+    {
+      "mode": 2,
+      "canonical_corr": 0.597,
+      "you_weights_[zF0, zL]": [
+        1.028,
+        -0.325
+      ],
+      "nahida_weights_[zF0, zL]": [
+        0.994,
+        -0.252
+      ]
+    }
+  ]
+}
