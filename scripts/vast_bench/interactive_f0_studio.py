@@ -735,6 +735,7 @@ STUDIO_HTML = r"""<!doctype html>
     <img src="/pgt/parallel_gt_autopsy.png" style="max-width:100%; border-radius:8px; margin-top:6px; background:#fff;" onerror="this.style.display='none'">
   </div>
   <div id="pgtAutopsy"></div>
+  <div id="pgtPitchGallery"></div>
   <div id="pgtCube"></div>
   <div id="pgtPhysics"></div>
   <div id="pgtSummary"></div>
@@ -1750,6 +1751,63 @@ async function loadParallelGTResults() {
   });
   document.getElementById('pgtCards').innerHTML = html;
 
+  // Render Ranked DTW-Aligned Pitch-Only Gallery (Highest -> Lowest Match, ZERO mel spectrograms!)
+  const pgr = await fetch('/api/pgt_pitch_gallery');
+  const pgd = await pgr.json();
+  if (pgd && pgd.selected && pgd.selected.length) {
+    let ghtml = `<div class="card" style="margin-bottom:14px;">
+      <b>🎵 DTW-Aligned Pitch-Only Comparison: Me vs Ground Truth (Sorted Highest Match → Lowest Match, 9 Selected of ${pgd.total_clips})</b>
+      <div class="sub" style="margin-bottom:8px;"><b>Zero mel spectrograms!</b> Pure F0 curves only (Real Nahida Pink vs My DTW-Aligned F0 Cyan, pure clip-median shift only). Voice A/B fixes <code>c_nahida</code> identically so <b>100% of what you hear is PITCH ONLY</b>, plus Pure Sine-Wave F0 melodies!</div>
+      <img src="/pgt/pitch_gallery/pitch_leaderboard_27clips.png" style="max-width:100%; border-radius:8px; margin:6px 0 14px; background:#fff;" onerror="this.style.display='none'">`;
+    pgd.selected.forEach(item => {
+      const tCol = item.tier === 'TOP MATCH' ? '#10b981' : (item.tier === 'MID MATCH' ? '#38bdf8' : '#f43f5e');
+      ghtml += `<div style="margin-top:14px; border-top:1px solid var(--border); padding-top:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+          <div>
+            <span class="badge" style="background:${tCol}; color:#0f172a; border:none;">#${item.rank} / ${item.of_total} · ${item.tier}</span>
+            <b style="color:#f8fafc; font-size:14px;">Clip ${item.stem}</b> &nbsp;
+            <span style="color:#fde68a; font-size:13px;">${item.text}</span>
+          </div>
+          <div style="font-size:11.5px; color:#cbd5e1;">
+            <span class="badge">r = ${item.f0_corr>=0?'+':''}${item.f0_corr.toFixed(3)}</span>
+            <span class="badge">MAE = ${item.f0_mae_st.toFixed(2)} st</span>
+            <span class="badge">±1.5st = ${item.within_15st_pct.toFixed(0)}%</span>
+            <span class="badge">Swing: Nah ${item.swing_ref_st}st vs Me ${item.swing_usr_st}st</span>
+          </div>
+        </div>
+        <img src="/pgt/pitch_gallery/plots/${item.plot_png}" style="max-width:100%; border-radius:8px; margin:4px 0 8px; background:#fff;">
+        <div class="ctrl-grid">
+          <div class="take-item">
+            <div style="font-weight:700; font-size:11.5px; color:#f472b6;">1. Real Nahida GT (Original)</div>
+            <audio controls preload="none" src="/pgt/pitch_gallery/wavs/${item.wav_gt_nahida}"></audio>
+          </div>
+          <div class="take-item">
+            <div style="font-weight:700; font-size:11.5px; color:#ec4899;">2. Pitch-Only: Ground-Truth Nahida F0</div>
+            <audio controls preload="none" src="/pgt/pitch_gallery/wavs/${item.wav_voice_pitch_gt}"></audio>
+          </div>
+          <div class="take-item">
+            <div style="font-weight:700; font-size:11.5px; color:#38bdf8;">3. Pitch-Only: MY DTW-Aligned F0</div>
+            <audio controls preload="none" src="/pgt/pitch_gallery/wavs/${item.wav_voice_pitch_me}"></audio>
+          </div>
+          <div class="take-item">
+            <div style="font-weight:700; font-size:11.5px; color:#f9a8d4;">4. Pure Sine Wave: Nahida F0</div>
+            <audio controls preload="none" src="/pgt/pitch_gallery/wavs/${item.wav_sine_pitch_gt}"></audio>
+          </div>
+          <div class="take-item">
+            <div style="font-weight:700; font-size:11.5px; color:#7dd3fc;">5. Pure Sine Wave: MY DTW F0</div>
+            <audio controls preload="none" src="/pgt/pitch_gallery/wavs/${item.wav_sine_pitch_me}"></audio>
+          </div>
+          <div class="take-item">
+            <div style="font-weight:700; font-size:11.5px; color:#94a3b8;">6. My Original Shadowing</div>
+            <audio controls preload="none" src="/pgt/pitch_gallery/wavs/${item.wav_src_me}"></audio>
+          </div>
+        </div>
+      </div>`;
+    });
+    ghtml += '</div>';
+    document.getElementById('pgtPitchGallery').innerHTML = ghtml;
+  }
+
   // Render 4-Way Pitch & Loudness Geometry + Full 2^3 = 8 Factorial Probe Cube (00014, 00132, 00189, 00030!)
   const cr = await fetch('/api/pgt_cube');
   const cd = await cr.json();
@@ -1823,9 +1881,8 @@ async function loadParallelGTResults() {
     const byStem = {};
     probes.forEach(x => { (byStem[x.stem] ||= []).push(x); });
     let phtml = `<div class="card" style="margin-bottom:14px;">
-      <b>🔬 Physical &amp; Acoustic Domain-Knowledge Autopsy: "Soft/Kind/Sigh-Like" vs "Strict/Harsh" (Zero Neural Training!)</b>
-      <div class="sub" style="margin-bottom:8px;">Frame-by-frame zoom on <b>00132 (これ、あなたも使えるわよね。)</b> + 27-clip physical fingerprint + 6 pure-physics F0/UV probes (fixed Real Nahida <code>c_ref</code>) including the <b>Macro (&lt;2.2 Hz) vs Micro (&gt;2.2 Hz) F0 Smoking-Gun Split</b>!</div>
-      <img src="/pgt/physics/clip_00132_softness_zoom.png" style="max-width:100%; border-radius:8px; margin:6px 0 12px; background:#fff;" onerror="this.style.display='none'">
+      <b>🔬 Physical &amp; Acoustic Domain-Knowledge Probes: Macro (&lt;2.2 Hz) vs Micro (&gt;2.2 Hz) F0 &amp; UV Split</b>
+      <div class="sub" style="margin-bottom:8px;">27-clip physical fingerprint + 6 pure-physics F0/UV probes (fixed Real Nahida <code>c_ref</code>) including the <b>Macro (&lt;2.2 Hz) vs Micro (&gt;2.2 Hz) F0 Smoking-Gun Split</b>!</div>
       <img src="/pgt/physics/population_softness_physics.png" style="max-width:100%; border-radius:8px; margin:6px 0 14px; background:#fff;" onerror="this.style.display='none'">`;
     Object.keys(byStem).sort().forEach(st => {
       const grp = byStem[st];
@@ -1943,6 +2000,10 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
                     ctype = "image/png" if fp.suffix == ".png" else ("audio/wav" if fp.suffix == ".wav" else "application/octet-stream")
                     self._send_bytes(fp.read_bytes(), ctype)
                     return
+            if u.path == "/api/pgt_pitch_gallery":
+                gp = PARALLEL_GT_DIR / "pitch_gallery" / "pitch_gallery.json"
+                self._send_json(json.loads(gp.read_text(encoding="utf-8")) if gp.exists() else {})
+                return
             if u.path == "/api/pgt_cube":
                 cp = PARALLEL_GT_DIR / "cube_2x2x2" / "cube_2x2x2_results.json"
                 self._send_json(json.loads(cp.read_text(encoding="utf-8")) if cp.exists() else {})
