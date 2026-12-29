@@ -62,6 +62,7 @@ from .plot_exp_v6_forensics import extract_fcpe_f0, extract_rms_db
 
 LAB_DIR = Path("/home/z/voicepaw2/bench_results/exp_v6_local_lab")
 EXP_V6_GAL_DIR = Path("/home/z/voicepaw2/bench_results/exp_v6/gallery")
+PARALLEL_GT_DIR = Path("/home/z/voicepaw2/bench_results/parallel_nahida_gt")
 SAVED_TAKES_DIR = LAB_DIR / "manual_takes"
 
 
@@ -534,6 +535,7 @@ STUDIO_HTML = r"""<!doctype html>
   <button class="tabbtn" onclick="showTab('f0lab', this)">3. My 7 Simple F0 Trials (Voice + Pure Sine)</button>
   <button class="tabbtn" onclick="showTab('figs', this)">4. All Model &amp; F0 Figures (Cheat-Sheet)</button>
   <button class="tabbtn" onclick="showTab('crazy', this)">5. Crazy Ideas Lab (Franken-Nahida &amp; Wild ODEs!)</button>
+  <button class="tabbtn" onclick="showTab('pgt', this)">6. Parallel Nahida GT Overfit &amp; Autopsy (27 Clips!)</button>
 </div>
 
 <!-- ================= TAB 1: INTERACTIVE MANUAL F0 SCULPTOR ================= -->
@@ -723,6 +725,18 @@ STUDIO_HTML = r"""<!doctype html>
   </div>
   <div id="crazySummary"></div>
   <div id="crazyCards"></div>
+</div>
+
+<!-- ================= TAB 6: PARALLEL NAHIDA GT OVERFIT & AUTOPSY ================= -->
+<div id="tab_pgt" class="panel">
+  <div class="card" style="margin-bottom:14px;">
+    <b>Parallel Nahida Ground-Truth Forensic Autopsy &amp; 9-Rung Overfit Ladder (27 Shadowed Clips, Frame-Exact DTW!)</b>
+    <div class="sub" style="margin-bottom:8px;">Per-clip brain/shadowing delay &amp; local tempo drift are aligned frame-by-frame via 46-class Phoneme + Speaker-Invariant Kotoba-Delta DTW (<b>98.3% exact non-silence phoneme match!</b>). Compares <b>20-clip train (Overfit)</b> vs <b>7-clip held-out (Unseen)</b> across Oracle Ceilings, Content-vs-F0 Probes, Ridge, Conv-MLP, LOCO Stitching, and <b>Direct Parallel Flow-Matching Fine-Tuning</b>!</div>
+    <img src="/pgt/parallel_gt_autopsy.png" style="max-width:100%; border-radius:8px; margin-top:6px; background:#fff;" onerror="this.style.display='none'">
+  </div>
+  <div id="pgtAutopsy"></div>
+  <div id="pgtSummary"></div>
+  <div id="pgtCards"></div>
 </div>
 
 <script>
@@ -1657,6 +1671,82 @@ async function loadCrazyResults() {
     html += '</div></div>';
   });
   document.getElementById('crazyCards').innerHTML = html;
+  await loadParallelGTResults();
+}
+
+async function loadParallelGTResults() {
+  const r = await fetch('/api/pgt_results');
+  const d = await r.json();
+  const recs = d.records || [];
+  const f = d.forensics || null;
+  if (!recs.length) {
+    document.getElementById('pgtSummary').innerHTML = '<div class="card">No Parallel Nahida GT results yet.</div>';
+    return;
+  }
+  if (f) {
+    const vu = f.split_metrics?.val7_unseen || {};
+    const tr = f.split_metrics?.train20 || {};
+    document.getElementById('pgtAutopsy').innerHTML = `<div class="card" style="margin-bottom:14px;">
+      <b>Acoustic Ground-Truth Autopsy (27 Exact-Sentence Parallel Pairs, DTW-Aligned)</b>
+      <div class="ctrl-grid" style="margin-top:8px;">
+        <div class="take-item"><b>Headphone Bleed SNR</b><br><span style="color:#34d399;font-size:18px;font-weight:700;">+${f.mean_bleed_snr_db} dB</span><br><span style="font-size:11px;color:#94a3b8;">Clean mic capture!</span></div>
+        <div class="take-item"><b>DTW Phoneme Match</b><br><span style="color:#38bdf8;font-size:18px;font-weight:700;">${f.phon_acc_nonsil_pct}%</span><br><span style="font-size:11px;color:#94a3b8;">Non-silence exact 46-cls</span></div>
+        <div class="take-item"><b>Exact F0 Gap &amp; Swing</b><br><span style="color:#f472b6;font-size:15px;font-weight:700;">+${f.f0_med_shift_st} st</span><br><span style="font-size:11px;color:#94a3b8;">Swing: Nahida ${f.f0_swing_ref_st}st vs You ${f.f0_swing_usr_st}st</span></div>
+        <div class="take-item"><b>RMS→F0 Sag Slope</b><br><span style="color:#fbbf24;font-size:15px;font-weight:700;">5× steeper!</span><br><span style="font-size:11px;color:#94a3b8;">Nahida +${f.f0_rms_slope_ref_st_per_db} vs You +${f.f0_rms_slope_usr_st_per_db} st/dB</span></div>
+        <div class="take-item"><b>Kotoba Cos (Unseen 7)</b><br><span style="color:#34d399;font-size:15px;font-weight:700;">${vu.cos_raw} → ${vu.cos_mlp}</span><br><span style="font-size:11px;color:#94a3b8;">Raw → Conv-MLP (Train: ${tr.cos_mlp})</span></div>
+      </div>
+    </div>`;
+  }
+
+  const bySys = {};
+  recs.forEach(x => { (bySys[x.system] ||= []).push(x); });
+  const avg = (arr, k) => arr.length ? arr.reduce((a,b) => a + (b.metrics?.[k] || 0), 0) / arr.length : 0;
+  let tbl = '<div class="card" style="margin-bottom:14px;"><table><tr><th>Rung / System</th><th>UNSEEN SimT ↑</th><th>UNSEEN AntiM ↑</th><th>UNSEEN CER ↓</th><th>OVERFIT SimT ↑</th><th>OVERFIT AntiM ↑</th><th>OVERFIT CER ↓</th><th>flat 1-4k ↓</th><th>Description</th></tr>';
+  Object.keys(bySys).sort().forEach(s => {
+    const g = bySys[s];
+    const gu = g.filter(x => x.split === 'unseen');
+    const go = g.filter(x => x.split === 'overfit_train');
+    const hl = s.startsWith('08_') ? ' style="background:rgba(16,185,129,0.16);"' : (s.startsWith('00_')||s.startsWith('01_')||s.startsWith('02_') ? ' style="background:#0f172a;opacity:0.9;"' : '');
+    tbl += `<tr${hl}><td><b>${s}</b></td><td><b>${avg(gu,'sim_tgt').toFixed(3)}</b></td><td><b>${avg(gu,'anti_male_margin')>=0?'+':''}${avg(gu,'anti_male_margin').toFixed(3)}</b></td><td><b>${(avg(gu,'cer')*100).toFixed(1)}%</b></td><td>${avg(go,'sim_tgt').toFixed(3)}</td><td>${avg(go,'anti_male_margin')>=0?'+':''}${avg(go,'anti_male_margin').toFixed(3)}</td><td>${(avg(go,'cer')*100).toFixed(1)}%</td><td>${avg(g,'flat_1_4k').toFixed(3)}</td><td style="font-size:11px;color:#cbd5e1;">${g[0].note || ''}</td></tr>`;
+  });
+  tbl += '</table></div>';
+  document.getElementById('pgtSummary').innerHTML = tbl;
+
+  const byPk = {};
+  recs.forEach(x => { (byPk[x.pair_key] ||= []).push(x); });
+  let html = '';
+  Object.keys(byPk).sort().forEach(pk => {
+    const grp = byPk[pk].sort((a,b) => a.system.localeCompare(b.system));
+    const f0 = grp[0];
+    const srcRel = '/pgt/wavs/' + f0.src_wav.split('/').pop();
+    const refRel = '/pgt/wavs/' + f0.ref_wav.split('/').pop();
+    const tagCol = f0.split === 'unseen' ? '#34d399' : '#c084fc';
+    html += `<div class="card" style="margin-bottom:14px;">
+      <div style="margin-bottom:8px;"><b style="color:${tagCol};">${pk}</b> &nbsp; <span style="color:#fde68a; font-size:12px;">${f0.gt_text}</span></div>
+      <div class="row" style="margin-bottom:10px;">
+        <div style="flex:1;"><label>YOUR SHADOWED RECORDING</label><audio controls preload="none" src="${srcRel}"></audio></div>
+        <div style="flex:1;"><label>GROUND-TRUTH REAL NAHIDA (EXACT SAME LINE!)</label><audio controls preload="none" src="${refRel}"></audio></div>
+      </div>
+      <div class="ctrl-grid">`;
+    grp.forEach(item => {
+      const wRel = '/pgt/wavs/' + item.wav_path.split('/').pop();
+      const m = item.metrics || {};
+      const col = item.system.startsWith('08_') ? '#34d399' : (item.system.startsWith('00_')||item.system.startsWith('01_')||item.system.startsWith('02_') ? '#f472b6' : '#38bdf8');
+      html += `<div class="take-item">
+        <div style="font-weight:700; font-size:12px; color:${col};">${item.system}</div>
+        <div style="font-size:11px; color:#cbd5e1; margin:3px 0;">
+          <span class="badge">AntiM ${(m.anti_male_margin||0)>=0?'+':''}${(m.anti_male_margin||0).toFixed(2)}</span>
+          <span class="badge">SimT ${(m.sim_tgt||0).toFixed(2)}</span>
+          <span class="badge">CER ${((m.cer||0)*100).toFixed(1)}%</span>
+          <span class="badge">flat ${(m.flat_1_4k||0).toFixed(3)}</span>
+        </div>
+        <div style="font-size:10.5px; color:#94a3b8; margin-bottom:4px;">${item.note || ''}</div>
+        <audio controls preload="none" src="${wRel}"></audio>
+      </div>`;
+    });
+    html += '</div></div>';
+  });
+  document.getElementById('pgtCards').innerHTML = html;
 }
 
 function syncSliderLabels() {
@@ -1753,6 +1843,20 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
                 fp = (EXP_V6_GAL_DIR / rel).resolve()
                 if str(fp).startswith(str(EXP_V6_GAL_DIR.resolve())) and fp.is_file():
                     ctype = "image/png" if fp.suffix == ".png" else ("audio/wav" if fp.suffix == ".wav" else "application/octet-stream")
+                    self._send_bytes(fp.read_bytes(), ctype)
+                    return
+            if u.path == "/api/pgt_results":
+                rp = PARALLEL_GT_DIR / "results.json"
+                fp = PARALLEL_GT_DIR / "forensics.json"
+                recs = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else []
+                foren = json.loads(fp.read_text(encoding="utf-8")) if fp.exists() else None
+                self._send_json({"records": recs, "forensics": foren})
+                return
+            if u.path.startswith("/pgt/"):
+                rel = u.path[len("/pgt/"):]
+                fp = (PARALLEL_GT_DIR / rel).resolve()
+                if str(fp).startswith(str(PARALLEL_GT_DIR.resolve())) and fp.is_file():
+                    ctype = "audio/wav" if fp.suffix == ".wav" else ("image/png" if fp.suffix == ".png" else "application/octet-stream")
                     self._send_bytes(fp.read_bytes(), ctype)
                     return
             if u.path == "/api/crazy_results":

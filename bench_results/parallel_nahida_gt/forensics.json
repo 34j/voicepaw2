@@ -1,0 +1,418 @@
+{
+  "num_pairs": 27,
+  "num_train": 20,
+  "num_val_unseen": 7,
+  "mean_dtw_cost": 0.198,
+  "mean_bleed_snr_db": 20.4,
+  "mean_phon_acc_all_pct": 89.9,
+  "phon_acc_nonsil_pct": 98.3,
+  "top_phoneme_confusions": [
+    {
+      "ref": "w",
+      "user": "a",
+      "frames": 10
+    },
+    {
+      "ref": "e",
+      "user": "u",
+      "frames": 7
+    },
+    {
+      "ref": "ch",
+      "user": "ts",
+      "frames": 6
+    },
+    {
+      "ref": "I",
+      "user": "i",
+      "frames": 4
+    },
+    {
+      "ref": "d",
+      "user": "g",
+      "frames": 4
+    },
+    {
+      "ref": "I",
+      "user": "U",
+      "frames": 4
+    },
+    {
+      "ref": "t",
+      "user": "o",
+      "frames": 3
+    },
+    {
+      "ref": "o",
+      "user": "t",
+      "frames": 3
+    },
+    {
+      "ref": "i",
+      "user": "t",
+      "frames": 3
+    },
+    {
+      "ref": "i",
+      "user": "e",
+      "frames": 3
+    }
+  ],
+  "f0_med_shift_st": 15.86,
+  "f0_swing_ref_st": 9.04,
+  "f0_swing_usr_st": 7.79,
+  "f0_air_slope_ref_st": -2.36,
+  "f0_air_slope_usr_st": -2.58,
+  "f0_rms_slope_ref_st_per_db": 0.022,
+  "f0_rms_slope_usr_st_per_db": 0.108,
+  "split_metrics": {
+    "train20": {
+      "cos_raw": 0.757,
+      "cos_global": 0.762,
+      "cos_phon": 0.769,
+      "cos_ridge": 0.916,
+      "cos_mlp": 0.919,
+      "cos_loco_stitch": 0.665,
+      "f0_mae_med": 2.32,
+      "f0_mae_lung": 2.254,
+      "f0_mae_mlp": 0.389
+    },
+    "val7_unseen": {
+      "cos_raw": 0.782,
+      "cos_global": 0.787,
+      "cos_phon": 0.79,
+      "cos_ridge": 0.758,
+      "cos_mlp": 0.827,
+      "cos_loco_stitch": 0.696,
+      "f0_mae_med": 2.979,
+      "f0_mae_lung": 3.081,
+      "f0_mae_mlp": 2.956
+    }
+  },
+  "per_clip": [
+    {
+      "stem": "00003",
+      "text": "それは、あなたの「良い」と「悪い」の定義によるわね。",
+      "split": "val",
+      "dtw_cost": 0.183,
+      "phon_acc_pct": 91.0,
+      "cos_raw": 0.765,
+      "f0_r_dtw": 0.637,
+      "f0_mae_med_st": 3.55,
+      "f0_mae_lung_st": 3.58,
+      "bleed_snr_db": 28.0
+    },
+    {
+      "stem": "00014",
+      "text": "準備をして、もうすぐ世界樹へ送るわ。",
+      "split": "train",
+      "dtw_cost": 0.214,
+      "phon_acc_pct": 86.4,
+      "cos_raw": 0.76,
+      "f0_r_dtw": 0.65,
+      "f0_mae_med_st": 1.78,
+      "f0_mae_lung_st": 1.84,
+      "bleed_snr_db": 28.6
+    },
+    {
+      "stem": "00030",
+      "text": "しかも、今もまだ集めているんでしょ？",
+      "split": "val",
+      "dtw_cost": 0.206,
+      "phon_acc_pct": 83.1,
+      "cos_raw": 0.787,
+      "f0_r_dtw": 0.758,
+      "f0_mae_med_st": 3.75,
+      "f0_mae_lung_st": 3.85,
+      "bleed_snr_db": 29.6
+    },
+    {
+      "stem": "00032",
+      "text": "その質問の答えはとても明白よ。",
+      "split": "train",
+      "dtw_cost": 0.149,
+      "phon_acc_pct": 92.9,
+      "cos_raw": 0.84,
+      "f0_r_dtw": 0.761,
+      "f0_mae_med_st": 1.63,
+      "f0_mae_lung_st": 1.87,
+      "bleed_snr_db": 9.8
+    },
+    {
+      "stem": "00034",
+      "text": "これから先のことは、彼の運次第ね。",
+      "split": "train",
+      "dtw_cost": 0.184,
+      "phon_acc_pct": 90.7,
+      "cos_raw": 0.8,
+      "f0_r_dtw": 0.695,
+      "f0_mae_med_st": 1.75,
+      "f0_mae_lung_st": 1.45,
+      "bleed_snr_db": 23.7
+    },
+    {
+      "stem": "00064",
+      "text": "一つ、とても気がかりなことがあるわ。",
+      "split": "val",
+      "dtw_cost": 0.18,
+      "phon_acc_pct": 91.5,
+      "cos_raw": 0.776,
+      "f0_r_dtw": 0.828,
+      "f0_mae_med_st": 1.62,
+      "f0_mae_lung_st": 1.78,
+      "bleed_snr_db": 17.4
+    },
+    {
+      "stem": "00076",
+      "text": "その…少し考えさせて…",
+      "split": "train",
+      "dtw_cost": 0.279,
+      "phon_acc_pct": 82.4,
+      "cos_raw": 0.656,
+      "f0_r_dtw": 0.736,
+      "f0_mae_med_st": 2.15,
+      "f0_mae_lung_st": 2.17,
+      "bleed_snr_db": 26.8
+    },
+    {
+      "stem": "00078",
+      "text": "ごめんなさい、おそらくそうよ。",
+      "split": "train",
+      "dtw_cost": 0.275,
+      "phon_acc_pct": 82.0,
+      "cos_raw": 0.721,
+      "f0_r_dtw": 0.491,
+      "f0_mae_med_st": 3.23,
+      "f0_mae_lung_st": 3.02,
+      "bleed_snr_db": 30.6
+    },
+    {
+      "stem": "00113",
+      "text": "ふふっ、私もそう思うわ。",
+      "split": "train",
+      "dtw_cost": 0.229,
+      "phon_acc_pct": 92.7,
+      "cos_raw": 0.594,
+      "f0_r_dtw": 0.525,
+      "f0_mae_med_st": 3.95,
+      "f0_mae_lung_st": 3.82,
+      "bleed_snr_db": 9.1
+    },
+    {
+      "stem": "00125",
+      "text": "あなたたちの至高の力が必要なの。",
+      "split": "train",
+      "dtw_cost": 0.182,
+      "phon_acc_pct": 93.5,
+      "cos_raw": 0.766,
+      "f0_r_dtw": 0.705,
+      "f0_mae_med_st": 2.13,
+      "f0_mae_lung_st": 2.08,
+      "bleed_snr_db": 17.9
+    },
+    {
+      "stem": "00129",
+      "text": "まだ行ったことのない場所がたくさんあるの。",
+      "split": "train",
+      "dtw_cost": 0.18,
+      "phon_acc_pct": 91.5,
+      "cos_raw": 0.815,
+      "f0_r_dtw": 0.734,
+      "f0_mae_med_st": 6.37,
+      "f0_mae_lung_st": 5.87,
+      "bleed_snr_db": 10.6
+    },
+    {
+      "stem": "00132",
+      "text": "これ、あなたも使えるわよね。",
+      "split": "train",
+      "dtw_cost": 0.262,
+      "phon_acc_pct": 80.8,
+      "cos_raw": 0.735,
+      "f0_r_dtw": 0.801,
+      "f0_mae_med_st": 1.21,
+      "f0_mae_lung_st": 1.16,
+      "bleed_snr_db": 23.6
+    },
+    {
+      "stem": "00133",
+      "text": "これは、私が持つべき美徳なのかもしれないわね。",
+      "split": "train",
+      "dtw_cost": 0.144,
+      "phon_acc_pct": 98.0,
+      "cos_raw": 0.816,
+      "f0_r_dtw": 0.689,
+      "f0_mae_med_st": 2.68,
+      "f0_mae_lung_st": 2.74,
+      "bleed_snr_db": 15.6
+    },
+    {
+      "stem": "00139",
+      "text": "あなたの巣で一息つけること、とても嬉しく思うわ。",
+      "split": "val",
+      "dtw_cost": 0.227,
+      "phon_acc_pct": 85.6,
+      "cos_raw": 0.796,
+      "f0_r_dtw": 0.797,
+      "f0_mae_med_st": 1.26,
+      "f0_mae_lung_st": 1.52,
+      "bleed_snr_db": 10.3
+    },
+    {
+      "stem": "00144",
+      "text": "まずはどこかの国で試してみるしかないわね。",
+      "split": "train",
+      "dtw_cost": 0.116,
+      "phon_acc_pct": 99.7,
+      "cos_raw": 0.819,
+      "f0_r_dtw": 0.785,
+      "f0_mae_med_st": 1.74,
+      "f0_mae_lung_st": 2.07,
+      "bleed_snr_db": 17.2
+    },
+    {
+      "stem": "00173",
+      "text": "みんな、ここにいたのね。本当によかったわ。",
+      "split": "val",
+      "dtw_cost": 0.209,
+      "phon_acc_pct": 91.6,
+      "cos_raw": 0.764,
+      "f0_r_dtw": 0.531,
+      "f0_mae_med_st": 6.13,
+      "f0_mae_lung_st": 5.88,
+      "bleed_snr_db": 26.8
+    },
+    {
+      "stem": "00178",
+      "text": "でも幸い、混乱はすでに収まったようね。",
+      "split": "train",
+      "dtw_cost": 0.203,
+      "phon_acc_pct": 85.8,
+      "cos_raw": 0.764,
+      "f0_r_dtw": 0.843,
+      "f0_mae_med_st": 1.55,
+      "f0_mae_lung_st": 1.75,
+      "bleed_snr_db": 16.0
+    },
+    {
+      "stem": "00189",
+      "text": "そう。何か知りたいことでもあるの？",
+      "split": "val",
+      "dtw_cost": 0.204,
+      "phon_acc_pct": 90.8,
+      "cos_raw": 0.751,
+      "f0_r_dtw": 0.724,
+      "f0_mae_med_st": 2.1,
+      "f0_mae_lung_st": 2.28,
+      "bleed_snr_db": 20.0
+    },
+    {
+      "stem": "00208",
+      "text": "でも緊張と同時に、好奇心も湧いているの。",
+      "split": "train",
+      "dtw_cost": 0.221,
+      "phon_acc_pct": 88.0,
+      "cos_raw": 0.745,
+      "f0_r_dtw": 0.684,
+      "f0_mae_med_st": 1.72,
+      "f0_mae_lung_st": 2.0,
+      "bleed_snr_db": -2.0
+    },
+    {
+      "stem": "00234",
+      "text": "ちょっと待っててちょうだい、すぐ連絡するから。",
+      "split": "train",
+      "dtw_cost": 0.159,
+      "phon_acc_pct": 95.1,
+      "cos_raw": 0.789,
+      "f0_r_dtw": 0.643,
+      "f0_mae_med_st": 3.95,
+      "f0_mae_lung_st": 3.37,
+      "bleed_snr_db": 24.2
+    },
+    {
+      "stem": "00237",
+      "text": "何はともあれ、無事に目覚められてよかったわ。",
+      "split": "train",
+      "dtw_cost": 0.181,
+      "phon_acc_pct": 92.7,
+      "cos_raw": 0.749,
+      "f0_r_dtw": 0.648,
+      "f0_mae_med_st": 1.69,
+      "f0_mae_lung_st": 1.46,
+      "bleed_snr_db": 26.0
+    },
+    {
+      "stem": "00243",
+      "text": "ありがとう、すぐに行ってみるわ。",
+      "split": "train",
+      "dtw_cost": 0.191,
+      "phon_acc_pct": 94.1,
+      "cos_raw": 0.742,
+      "f0_r_dtw": 0.795,
+      "f0_mae_med_st": 1.92,
+      "f0_mae_lung_st": 1.83,
+      "bleed_snr_db": 17.6
+    },
+    {
+      "stem": "00249",
+      "text": "ええ、万全の準備を忘れずにね。",
+      "split": "train",
+      "dtw_cost": 0.167,
+      "phon_acc_pct": 97.3,
+      "cos_raw": 0.721,
+      "f0_r_dtw": 0.756,
+      "f0_mae_med_st": 2.13,
+      "f0_mae_lung_st": 1.99,
+      "bleed_snr_db": 18.8
+    },
+    {
+      "stem": "00258",
+      "text": "私の元素力を使えば、追い払えるはずよ。",
+      "split": "val",
+      "dtw_cost": 0.148,
+      "phon_acc_pct": 91.3,
+      "cos_raw": 0.836,
+      "f0_r_dtw": 0.693,
+      "f0_mae_med_st": 2.45,
+      "f0_mae_lung_st": 2.7,
+      "bleed_snr_db": 31.4
+    },
+    {
+      "stem": "00273",
+      "text": "見た目は重要じゃない…そうよね？",
+      "split": "train",
+      "dtw_cost": 0.228,
+      "phon_acc_pct": 88.1,
+      "cos_raw": 0.742,
+      "f0_r_dtw": 0.847,
+      "f0_mae_med_st": 0.9,
+      "f0_mae_lung_st": 1.12,
+      "bleed_snr_db": 25.6
+    },
+    {
+      "stem": "00284",
+      "text": "また見識を広められそうね。",
+      "split": "train",
+      "dtw_cost": 0.192,
+      "phon_acc_pct": 85.8,
+      "cos_raw": 0.816,
+      "f0_r_dtw": 0.695,
+      "f0_mae_med_st": 2.12,
+      "f0_mae_lung_st": 1.66,
+      "bleed_snr_db": 99.0
+    },
+    {
+      "stem": "00303",
+      "text": "まだ落ち込むには早いわ。突破口を探しましょう。",
+      "split": "train",
+      "dtw_cost": 0.233,
+      "phon_acc_pct": 84.1,
+      "cos_raw": 0.746,
+      "f0_r_dtw": 0.681,
+      "f0_mae_med_st": 1.8,
+      "f0_mae_lung_st": 1.8,
+      "bleed_snr_db": 26.9
+    }
+  ]
+}
