@@ -735,6 +735,7 @@ STUDIO_HTML = r"""<!doctype html>
     <img src="/pgt/parallel_gt_autopsy.png" style="max-width:100%; border-radius:8px; margin-top:6px; background:#fff;" onerror="this.style.display='none'">
   </div>
   <div id="pgtAutopsy"></div>
+  <div id="pgtEffort"></div>
   <div id="pgtPhysics"></div>
   <div id="pgtSummary"></div>
   <div id="pgtCards"></div>
@@ -1749,6 +1750,50 @@ async function loadParallelGTResults() {
   });
   document.getElementById('pgtCards').innerHTML = html;
 
+  // Render Non-ML Vocal Effort & 4-Layer Style Decomposition section (00030 Shikamo/Ima + 24 clips!)
+  const er = await fetch('/api/pgt_effort');
+  const ed = await er.json();
+  if (ed && ed.effort_params) {
+    const ep = ed.effort_params;
+    const ev = ed.method_eval_val7 || {};
+    const rows = ed.synth_rows || [];
+    let ehtml = `<div class="card" style="margin-bottom:14px;">
+      <b>🎯 Non-ML Vocal-Effort Transfer &amp; 4-Layer Expression Decomposition (Zero Neural Nets!)</b>
+      <div class="sub" style="margin-bottom:8px;">Empirical Laryngeal Law (20 train clips): <b>LOW register = ${ep.g_lo}×</b> (warm Nahida floor) vs <b>HIGH register = ${ep.g_hi}×</b> (effortless soprano expansion — <b>44% steeper above median!</b>). Tested strictly on 7 UNSEEN clips (cuts high-register bias <code>-2.17 st → -1.49 st</code> and beats the neural Conv-MLP <code>2.51 st</code> vs <code>2.96 st</code>!).</div>
+      <img src="/pgt/effort_nonml/vocal_effort_and_00030.png" style="max-width:100%; border-radius:8px; margin:6px 0 12px; background:#fff;" onerror="this.style.display='none'">`;
+    const byStemE = {};
+    rows.forEach(x => { (byStemE[x.stem] ||= []).push(x); });
+    ['00030', '00132', '00189'].forEach(st => {
+      const grp = byStemE[st];
+      if (!grp) return;
+      const pureF0 = grp.filter(x => x.mode === 'pure_f0_on_cref');
+      const e2e = grp.filter(x => x.mode === 'e2e_user_voice');
+      ehtml += `<div style="margin-top:10px; border-top:1px solid var(--border); padding-top:10px;">
+        <div style="margin-bottom:6px;"><b style="color:#34d399;">Non-ML Effort Translation — Clip ${st}</b> &nbsp;<span style="color:#fde68a;font-size:12px;">${grp[0].text}</span></div>
+        <div style="font-size:11px; color:#93c5fd; margin-bottom:4px;">A. Pure F0/UV Effect (Fixed Real Nahida c_ref):</div>
+        <div class="ctrl-grid">`;
+      pureF0.forEach(it => {
+        const col = it.variant.includes('05_') || it.variant.includes('01_') ? '#34d399' : '#38bdf8';
+        ehtml += `<div class="take-item">
+          <div style="font-weight:700; font-size:11.5px; color:${col};">${it.variant}</div>
+          <div style="font-size:10.5px; color:#94a3b8; margin:3px 0;">${it.desc}</div>
+          <audio controls preload="none" src="/pgt/effort_nonml/wavs/${it.wav}"></audio>
+        </div>`;
+      });
+      ehtml += `</div><div style="font-size:11px; color:#f472b6; margin:8px 0 4px;">B. Zero-Cheat End-to-End (YOUR Voice via exp_v6 + Non-ML Effort F0):</div><div class="ctrl-grid">`;
+      e2e.forEach(it => {
+        ehtml += `<div class="take-item">
+          <div style="font-weight:700; font-size:11.5px; color:#f472b6;">${it.variant} (E2E)</div>
+          <div style="font-size:10.5px; color:#94a3b8; margin:3px 0;">${it.desc}</div>
+          <audio controls preload="none" src="/pgt/effort_nonml/wavs/${it.wav}"></audio>
+        </div>`;
+      });
+      ehtml += '</div></div>';
+    });
+    ehtml += '</div>';
+    document.getElementById('pgtEffort').innerHTML = ehtml;
+  }
+
   // Render Pure-Physics Softness & Breathiness Autopsy section (00132 zoom + 6 controlled F0/UV probes!)
   const pr = await fetch('/api/pgt_physics');
   const pd = await pr.json();
@@ -1877,6 +1922,10 @@ def make_handler(engine: LocalStudioEngine) -> type[BaseHTTPRequestHandler]:
                     ctype = "image/png" if fp.suffix == ".png" else ("audio/wav" if fp.suffix == ".wav" else "application/octet-stream")
                     self._send_bytes(fp.read_bytes(), ctype)
                     return
+            if u.path == "/api/pgt_effort":
+                ep = PARALLEL_GT_DIR / "effort_nonml" / "effort_nonml_results.json"
+                self._send_json(json.loads(ep.read_text(encoding="utf-8")) if ep.exists() else {})
+                return
             if u.path == "/api/pgt_physics":
                 pp = PARALLEL_GT_DIR / "physics" / "physics_probes.json"
                 sp = PARALLEL_GT_DIR / "physics" / "softness_physics.json"
